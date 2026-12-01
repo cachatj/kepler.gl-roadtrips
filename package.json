@@ -36,12 +36,7 @@
     "./src/mcp",
     "./src/components",
     "./src/duckdb",
-<<<<<<< HEAD
-    "./src/ai-assistant",
-    "packages/*"
-=======
     "./src/sqlrooms"
->>>>>>> v3.3.0-alpha.31
   ],
   "repository": {
     "type": "git",
