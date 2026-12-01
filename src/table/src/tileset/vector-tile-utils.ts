@@ -4,7 +4,7 @@
 import {DATA_TYPES as ANALYZER_DATA_TYPES} from 'type-analyzer';
 import {ascending} from 'd3-array';
 import Console from 'global/console';
-import uniq from 'lodash/uniq';
+import uniq from 'es-toolkit/compat/uniq';
 import {DATA_TYPES} from 'type-analyzer';
 
 import {MVTSource, TileJSON} from '@loaders.gl/mvt';
@@ -354,12 +354,24 @@ function getTimeAnimationDomain(mappedValue: number[]): {
   return {domain, timeSteps, duration: clamped, mappedValue};
 }
 
-const pmTileTypeToAttrMap = {
+const pmTileTypeToAttrMap: Record<string, string> = {
   float32: 'number',
+  float64: 'number',
+  float: 'number',
+  number: 'number',
+  numeric: 'number',
   string: 'string',
   utf8: 'string',
   int: 'int',
-  boolean: 'boolean'
+  int32: 'int',
+  int64: 'int',
+  int4: 'int',
+  uint8: 'int',
+  uint16: 'int',
+  uint32: 'int',
+  uint64: 'int',
+  boolean: 'boolean',
+  bool: 'boolean'
 };
 
 /**
@@ -372,9 +384,10 @@ function pmTilesLayerToTippecanoeLayer(layers: TileJSON['layers']): TippecanoeLa
   for (const layer of layers) {
     const {fields = []} = layer || {};
     for (const pmField of fields) {
+      const mappedType = pmTileTypeToAttrMap[pmField.type];
       const attribute = {
         attribute: pmField.name,
-        type: pmTileTypeToAttrMap[pmField.type],
+        type: mappedType || pmField.type || 'string',
         count: pmField.uniqueValueCount,
         values: (pmField.values ?? []) as number[] | string[],
         min: pmField.min,
@@ -416,7 +429,9 @@ function collectAttributes(layers: TippecanoeLayer[] = []): VectorTileField[] {
   // parse indexed attribute, and put index key unidentified back as normal field
   for (const [name, attrs] of Object.entries(indexedAttributes)) {
     const {indexedField, unidentified} = parseIndexedField(name, attrs);
-    fields[indexedField.name] = indexedField;
+    if (indexedField) {
+      fields[indexedField.name] = indexedField;
+    }
     for (const unidentifiedAttr of unidentified) {
       if (unidentifiedAttr.attribute) {
         fields[unidentifiedAttr.attribute] =
@@ -446,7 +461,7 @@ function parseIndexedField(
   attrs: TippecanoeLayerAttribute[]
 ): {
   unidentified: TippecanoeLayerAttribute[];
-  indexedField: VectorTileField;
+  indexedField: VectorTileField | undefined;
 } {
   const unidentified: TippecanoeLayerAttribute[] = [];
   // analyze time format
@@ -475,7 +490,7 @@ function parseIndexedField(
         fieldTs = Number(indexKey);
       }
       const epoch = timeToUnixMilli(fieldTs, analyzedType.format);
-      if (epoch) {
+      if (epoch !== null && Number.isFinite(epoch)) {
         field.indexBy.mappedValue[epoch] = fieldName;
       }
     } else {
@@ -484,7 +499,7 @@ function parseIndexedField(
     }
   }
 
-  if (field.indexBy && field.indexBy.type === ALL_FIELD_TYPES.timestamp) {
+  if (field?.indexBy && field.indexBy.type === ALL_FIELD_TYPES.timestamp) {
     field.indexBy.timeDomain = getTimeAnimationDomain(
       Object.keys(field.indexBy.mappedValue).map(Number)
     );
@@ -517,7 +532,8 @@ export function getFilterProps(
         formatNumberByStep(min, step, 'floor'),
         formatNumberByStep(max, step, 'ceil')
       ];
-      const filterProps: NumericFieldFilterProps = {
+      const filterProps: NumericFieldFilterProps & {fieldType: string} = {
+        fieldType,
         domain,
         value: domain as [number, number],
         type: FILTER_TYPES.range,
@@ -531,7 +547,8 @@ export function getFilterProps(
     case ALL_FIELD_TYPES.boolean: {
       // Represent boolean as numeric range [0,1] to enable GPU filtering for vector tiles
       const domain: [number, number] = [0, 1];
-      const filterProps: NumericFieldFilterProps = {
+      const filterProps: NumericFieldFilterProps & {fieldType: string} = {
+        fieldType,
         domain,
         value: domain,
         type: FILTER_TYPES.range,
@@ -544,9 +561,10 @@ export function getFilterProps(
 
     default: {
       // Assume string for all other fields
-      const filterProps: StringFieldFilterProps = {
+      const filterProps: StringFieldFilterProps & {fieldType: string} = {
+        fieldType,
         domain: attribute.values as string[],
-        value: attribute.values as string[],
+        value: [],
         type: FILTER_TYPES.multiSelect,
         gpu: false
       };
@@ -592,6 +610,16 @@ function getAttributeDomain(type: string | null, attribute: TippecanoeLayerAttri
  */
 function mergeAttributeDomain(field: KeplerField, attribute: TippecanoeLayerAttribute): void {
   switch (field.type) {
+    case ALL_FIELD_TYPES.string: {
+      const filterProps = field.filterProps as StringFieldFilterProps | undefined;
+      if (filterProps && attributeTypeToFieldType(attribute.type).type === ALL_FIELD_TYPES.string) {
+        filterProps.domain = uniq([
+          ...(filterProps.domain || []),
+          ...(attribute.values || [])
+        ]).filter((value): value is string => typeof value === 'string');
+      }
+      return;
+    }
     case ALL_FIELD_TYPES.real:
     case ALL_FIELD_TYPES.integer: {
       const domain = field.metadata?.domain || field.filterProps?.domain;
@@ -711,7 +739,7 @@ export const getFieldsFromTile = async ({
       metadataUrl &&
       metadata &&
       metadata.fields?.length === 0 &&
-      metadata.minZoom &&
+      notNullOrUndefined(metadata.minZoom) &&
       metadata.bounds?.length === 4 &&
       (!metadata.pmtilesType || metadata.pmtilesType === PMTilesType.MVT)
     ) {
@@ -738,8 +766,8 @@ export const getFieldsFromTile = async ({
 
       metadata.fields = updatedFields;
     }
-  } catch {
-    // ignore, as this is experimental fallback
+  } catch (err) {
+    // field extraction from tile is best-effort
   }
 };
 

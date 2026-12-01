@@ -1,21 +1,24 @@
 // SPDX-License-Identifier: MIT
 // Copyright contributors to the kepler.gl project
 
-import bbox from '@turf/bbox';
+import {bbox} from '@turf/bbox';
+import type {AllGeoJSON} from '@turf/helpers';
 import copy from 'copy-to-clipboard';
 import deepmerge from 'deepmerge';
 import {console as Console} from 'global/window';
-import cloneDeep from 'lodash/cloneDeep';
-import get from 'lodash/get';
-import isEqual from 'lodash/isEqual';
-import pick from 'lodash/pick';
-import uniq from 'lodash/uniq';
-import xor from 'lodash/xor';
-import Task, {disableStackCapturing, withTask} from 'react-palm/tasks';
+import cloneDeep from 'es-toolkit/compat/cloneDeep';
+import get from 'es-toolkit/compat/get';
+import isEqual from 'es-toolkit/compat/isEqual';
+import pick from 'es-toolkit/compat/pick';
+import uniq from 'es-toolkit/compat/uniq';
+import xor from 'es-toolkit/compat/xor';
+import Task, {disableStackCapturing, withTask} from '@kepler.gl/tasks';
+import type {TaskDescriptor} from '@kepler.gl/tasks';
 // Tasks
 import {
   DELAY_TASK,
   ACTION_TASK,
+  EXPAND_ZIP_TASK,
   LOAD_FILE_TASK,
   PROCESS_FILE_DATA,
   UNWRAP_TASK
@@ -38,26 +41,54 @@ import {
   loadFilesErr,
   loadFilesSuccess,
   loadNextFile,
+  expandZipArchiveSuccess,
   nextFileBatch,
   setFilter,
   processFileContent,
   fitBounds as fitMapBounds,
   toggleLayerForMap,
   applyFilterConfig,
-  SetLoadingIndicatorPayload
+  SetLoadingIndicatorPayload,
+  loadColumnStatsSuccess,
+  loadColumnStatsError,
+  refreshDatasetSuccess,
+  refreshDatasetError,
+  refreshDatasetProgress,
+  setLoadingProgress
 } from '@kepler.gl/actions';
 
 // Utils
 import {
   FILTER_UPDATER_PROPS,
+  normalizeCameraBookmarks,
+  normalizeAnnotationCaption,
+  normalizeAnnotationLabelBackground,
+  normalizeAnnotationElevation,
+  normalizeAnnotationVerticalScale,
+  normalizeRulerStyle,
+  normalizeCameraTour,
   addNewLayersToSplitMap,
   snapToMarks,
   applyFilterFieldName,
+  applyTimeFilterEndFieldName,
   applyFiltersToDatasets,
   arrayInsert,
+  combineSplitMapsByIndex,
+  colorMaybeToRGB,
   computeSplitMapLayers,
   adjustValueToFilterDomain,
+  areFilterFieldTypesCompatible,
+  disableGpuIfInverted,
+  filterTypeUsesGpu,
+  getPlotBaseIndexByDataId,
   errorNotification,
+  successNotification,
+  editorFeaturesToFeatureCollection,
+  extractRowsInsideFeature,
+  isRasterTileExtractLayer,
+  isVectorTileExtractLayer,
+  mergeUserFeatureProperties,
+  toSketchFeature,
   featureToFilterValue,
   filterDatasetCPU,
   generatePolygonFilter,
@@ -75,11 +106,14 @@ import {
   removeFilterPlot,
   isLayerAnimatable,
   isSideFilter,
-  getApplicationConfig
+  getApplicationConfig,
+  validateFiltersUpdateDatasets,
+  normalizeLayerPropertyTransitions
 } from '@kepler.gl/utils';
-import {generateHashId, toArray} from '@kepler.gl/common-utils';
+import {generateHashId, toArray, arrayMove} from '@kepler.gl/common-utils';
 // Mergers
 import {
+  ALL_FIELD_TYPES,
   ANIMATION_WINDOW,
   BASE_SPEED,
   COMPARE_TYPES,
@@ -87,20 +121,48 @@ import {
   EDITOR_MODES,
   FILTER_TYPES,
   FILTER_VIEW_TYPES,
+  LAYER_TYPES,
   FPS,
   LIGHT_AND_SHADOW_EFFECT,
+  DISTANCE_FOG_TYPE,
+  SURFACE_FOG_TYPE,
   MAX_DEFAULT_TOOLTIPS,
   PLOT_TYPES,
   SORT_ORDER,
   SYNC_TIMELINE_MODES,
   CHANNEL_SCALES,
-  SCALE_TYPES
+  SCALE_TYPES,
+  INITIAL_ANNOTATION_KIND,
+  INITIAL_ANNOTATION_ANGLE,
+  INITIAL_ANNOTATION_ARM_LENGTH,
+  INITIAL_ANNOTATION_TEXT_WIDTH,
+  INITIAL_ANNOTATION_TEXT_HEIGHT,
+  INITIAL_ANNOTATION_LINE_WIDTH,
+  INITIAL_ANNOTATION_LINE_COLOR,
+  INITIAL_ANNOTATION_RULER_LENGTH_METERS,
+  INITIAL_ANNOTATION_TEXT_SIDE,
+  INITIAL_ANNOTATION_TEXT_VERTICAL_POSITION,
+  ANNOTATION_ANGLE_BY_PLACEMENT,
+  textPlacementFromAngle,
+  AnnotationKind,
+  DatasetType,
+  getRemoteSourceFormat,
+  GEOCODER_DATASET_NAME,
+  GEOCODER_ICON_COLOR,
+  GEOCODER_LAYER_ID
 } from '@kepler.gl/constants';
-import {LAYER_ID_LENGTH, Layer, LayerClasses} from '@kepler.gl/layers';
+import {
+  AGGREGATION_COUNT_LAYER_TYPES,
+  isPointCountLabel,
+  LAYER_ID_LENGTH,
+  Layer,
+  LayerClasses
+} from '@kepler.gl/layers';
 import {
   apply_,
   compose_,
   filterOutById,
+  if_,
   merge_,
   payload_,
   pick_,
@@ -111,6 +173,7 @@ import {isValidMerger, mergeStateFromMergers} from './merger-handler';
 import {
   VIS_STATE_MERGERS,
   createLayerFromConfig,
+  isSavedLayerConfigV1,
   parseLayerConfig,
   serializeFilter,
   serializeLayer,
@@ -119,31 +182,98 @@ import {
 } from './vis-state-merger';
 
 import KeplerGLSchema, {Merger, PostMergerPayload, VisState} from '@kepler.gl/schemas';
+import {
+  getFilesToParse,
+  hydrateExternallyHostedDataset,
+  isZipFileName,
+  loadExternallyHostedDataset,
+  needsExternallyHostedHydrate,
+  processConvertedGeojson,
+  type FileCacheItem,
+  type RemoteLoadProgress,
+  ZipArchiveExpansion
+} from '@kepler.gl/processors';
 
 import {
   Filter,
+  Feature,
   InteractionConfig,
   AnimationConfig,
   FilterAnimationConfig,
   Editor,
   Field,
-  TimeRangeFilter
+  LayerVisConfig,
+  RangeFilter,
+  TimeRangeFilter,
+  Annotation,
+  AnnotationPropsPartial,
+  RulerAnnotation,
+  ProtoDataset,
+  ChartConfig,
+  LayerChartConfig
 } from '@kepler.gl/types';
 import {Loader} from '@loaders.gl/loader-utils';
+import {addMetersToLngLat} from '@math.gl/web-mercator';
 
 import {
   Datasets,
+  KeplerTable,
+  FilterProps,
+  buildChangeColumnTypeData,
+  formatColumnTypeConversionError,
   assignGpuChannel,
+  buildDeleteColumnData,
+  buildRenameColumnData,
+  canMutateDatasetSchema,
   copyTableAndUpdate,
   createNewDataEntry,
+  getFieldValueAccessor,
   pinTableColumns,
+  showAllTableColumns,
+  toggleHiddenTableColumn,
   setFilterGpuMode,
   sortDatasetByColumn
 } from '@kepler.gl/table';
-import {findFieldsToShow} from './interaction-utils';
-import {calculateLayerData, findDefaultLayer, getLayerOrderFromLayers} from './layer-utils';
+import {remapChartsForDataset} from './column-edit-reconcile';
+import * as chartFilters from './chart-cross-filter';
+import {
+  findFieldsToShow,
+  getZoomOpacityAnnotationTargetId,
+  removeLayerFromZoomOpacity
+} from './interaction-utils';
+import {
+  calculateLayerData,
+  findDefaultLayer,
+  getLayerOrderFromLayers,
+  mergeLayerVisConfigForNewDatasets,
+  getNewLayerGroup,
+  addLayerOrGroupToLayerOrder,
+  removeElementFromLayerOrder,
+  getLayerGroupFromLayerOrder,
+  findParentGroupForLayer,
+  getIndexFromLayerEntryId,
+  updateLayerGroupInLayerOrder,
+  getFlatLayerOrder,
+  replaceLayerEntryInLayerOrder
+} from './layer-utils';
 import {getPropValueToMerger, hasPropsToMerge} from './merger-handler';
 import {mergeDatasetsByOrder} from './vis-state-merger';
+import {
+  addGroupByUpdater,
+  addJoinUpdater,
+  addSpatialJoinUpdater,
+  addSuitabilityUpdater,
+  executeGroupBy,
+  executeJoin,
+  executeSpatialJoin,
+  executeSuitability,
+  removeDatasetOpUpdater,
+  removeOpsForDatasets,
+  setGroupByConfigUpdater,
+  setJoinConfigUpdater,
+  setSpatialJoinConfigUpdater,
+  setSuitabilityConfigUpdater
+} from './dataset-ops-updaters';
 import {
   fixEffectOrder,
   getAnimatableVisibleLayers,
@@ -151,19 +281,22 @@ import {
   mergeTimeDomains,
   adjustValueToAnimationWindow,
   updateTimeFilterPlotType,
+  mergePlotGroupBy,
   getDefaultTimeFormat,
   LayerToFilterTimeInterval,
   TIME_INTERVALS_ORDERED,
   mergeFilterDomain,
-  initCustomPaletteByCustomScale
+  initCustomPaletteByCustomScale,
+  collectColumnValues,
+  getColumnStatistics,
+  optionalMapText
 } from '@kepler.gl/utils';
 import {createEffect} from '@kepler.gl/effects';
 import {PayloadAction} from '@reduxjs/toolkit';
 
 import {findMapBounds} from './data-utils';
 
-// react-palm
-// disable capture exception for react-palm call to withTask
+// disable stack capture for withTask calls that happen outside strict reducer context
 disableStackCapturing();
 
 /**
@@ -214,15 +347,28 @@ export const defaultInteractionConfig: InteractionConfig = {
     enabled: true,
     config: {
       fieldsToShow: {},
+      timezone: null,
       compareMode: false,
       compareType: COMPARE_TYPES.ABSOLUTE
+    }
+  },
+  legend: {
+    id: 'legend',
+    label: 'interactions.legend',
+    enabled: false,
+    config: {
+      hideInvisibleLayers: false
     }
   },
   geocoder: {
     id: 'geocoder',
     label: 'interactions.geocoder',
     enabled: false,
-    position: null
+    position: null,
+    config: {
+      limitSearch: false,
+      color: GEOCODER_ICON_COLOR
+    }
   },
   brush: {
     id: 'brush',
@@ -230,7 +376,7 @@ export const defaultInteractionConfig: InteractionConfig = {
     enabled: false,
     config: {
       // size is in km
-      size: 0.5
+      size: 2.5
     }
   },
   coordinate: {
@@ -238,6 +384,19 @@ export const defaultInteractionConfig: InteractionConfig = {
     label: 'interactions.coordinate',
     enabled: false,
     position: null
+  },
+  annotation: {
+    id: 'annotation',
+    label: 'interactions.annotation',
+    enabled: false
+  },
+  zoomOpacity: {
+    id: 'zoomOpacity',
+    label: 'interactions.fadeOnZoom',
+    enabled: false,
+    config: {
+      controllers: []
+    }
   }
 };
 
@@ -270,14 +429,15 @@ export const DEFAULT_EDITOR: Editor = {
 export const INITIAL_VIS_STATE: VisState = {
   // map info
   mapInfo: {
-    title: '',
-    description: ''
+    title: undefined,
+    description: undefined
   },
   // layers
   layers: [],
   layerData: [],
   layerToBeMerged: [],
   layerOrder: [],
+  layerOrderToBeMerged: null,
 
   // filters
   filters: [],
@@ -286,10 +446,27 @@ export const INITIAL_VIS_STATE: VisState = {
   // a collection of multiple dataset
   datasets: {},
   editingDataset: undefined,
+  groupBys: [],
+  joins: [],
+  suitabilities: [],
 
   // effects
   effects: [],
   effectOrder: [],
+
+  // charts (enabled by default; gated by enableChartsPanel)
+  charts: [],
+  chartsToBeMerged: [],
+
+  // camera bookmarks
+  cameraBookmarks: [],
+  cameraTour: null,
+
+  // annotations
+  annotations: [],
+  annotationsToBeMerged: [],
+  selectedAnnotationId: null,
+  isEditingAnnotationText: false,
 
   interactionConfig: defaultInteractionConfig,
   interactionToBeMerged: {},
@@ -324,8 +501,11 @@ export const INITIAL_VIS_STATE: VisState = {
 
   fileLoading: false,
   fileLoadingProgress: {},
+  stagedToAdd: null,
   // for loading datasets
   loadingIndicatorValue: 0,
+  loadingProgress: {},
+  loadingProcessing: {},
 
   loaders: [],
   loadOptions: {},
@@ -423,9 +603,12 @@ export function applyLayerConfigUpdater(
   action: VisStateActions.ApplyLayerConfigUpdaterAction
 ): VisState {
   const {oldLayerId, newLayerConfig, layerIndex} = action;
-  const newParsedLayer =
-    // will move visualChannels to the config prop
-    parseLayerConfig(state.schema, newLayerConfig);
+  // Saved configs have a visualChannels sibling; parsed/editor JSON folds those
+  // fields into config. Re-parsing the latter drops colorField and resets the scale.
+  const savedLayerConfig = isSavedLayerConfigV1(newLayerConfig);
+  const newParsedLayer = savedLayerConfig
+    ? parseLayerConfig(state.schema, newLayerConfig)
+    : newLayerConfig;
   const oldLayer = state.layers.find(l => l.id === oldLayerId);
   if (!oldLayer || !newParsedLayer) {
     return state;
@@ -439,7 +622,9 @@ export function applyLayerConfigUpdater(
     return state;
   }
   // Make sure the layer is valid and convert it to Layer
-  const newLayer = validateLayerWithData(dataset, newParsedLayer, state.layerClasses);
+  const newLayer = validateLayerWithData(dataset, newParsedLayer, state.layerClasses, {
+    keepUnlabeledAggregationTextLabel: savedLayerConfig
+  });
   if (!newLayer) {
     return state;
   }
@@ -716,27 +901,43 @@ function addOrRemoveTextLabels(newFields, textLabel, defaultTextLabel = DEFAULT_
 
   const currentFields = textLabel.map(tl => tl.field && tl.field.name).filter(d => d);
 
-  const addFields = newFields.filter(f => !currentFields.includes(f.name));
+  const addFields = newFields.filter(
+    (field, index) =>
+      field &&
+      field.name &&
+      !currentFields.includes(field.name) &&
+      newFields.findIndex(other => other && other.name === field.name) === index
+  );
   const deleteFields = currentFields.filter(f => !newFields.find(fd => fd.name === f));
 
   // delete
   newTextLabel = newTextLabel.filter(tl => tl.field && !deleteFields.includes(tl.field.name));
-  newTextLabel = !newTextLabel.length ? [defaultTextLabel] : newTextLabel;
+  // Aggregation defaults already name Point Count. Using that object as the
+  // empty placeholder, then appending the field just picked, inserts the same
+  // label twice. deck.gl then rejects the duplicate collision layer ids.
+  newTextLabel = !newTextLabel.length ? [{...defaultTextLabel, field: null}] : newTextLabel;
 
   // add
   newTextLabel = [
     ...newTextLabel.filter(tl => tl.field),
     ...addFields.map(af => ({
       ...defaultTextLabel,
-      field: af
+      field: af,
+      collisionEnabled: Boolean(
+        textLabel.find(tl => tl.collisionEnabled)?.collisionEnabled ??
+          defaultTextLabel.collisionEnabled
+      )
     }))
   ];
 
   return newTextLabel;
 }
 
-function updateTextLabelPropAndValue(idx, prop, value, textLabel) {
-  if (!Object.prototype.hasOwnProperty.call(textLabel[idx], prop)) {
+function updateTextLabelPropAndValue(idx, prop, value, textLabel, allowMissingProp = false) {
+  if (
+    !textLabel[idx] ||
+    (!allowMissingProp && !Object.prototype.hasOwnProperty.call(textLabel[idx], prop))
+  ) {
     return textLabel;
   }
 
@@ -772,13 +973,26 @@ export function layerTextLabelChangeUpdater(
   let newTextLabel = textLabel.slice();
   if (!textLabel[idx] && idx === textLabel.length) {
     // if idx is set to length, add empty text label
-    newTextLabel = [...textLabel, defaultTextLabel];
+    newTextLabel = [
+      ...textLabel,
+      {
+        ...defaultTextLabel,
+        // The slot is empty until a field is picked. Aggregation defaults already
+        // carry Point Count, and copying that field would add a second label.
+        field: null,
+        collisionEnabled: Boolean(textLabel[0]?.collisionEnabled)
+      }
+    ];
   }
 
   if (idx === 'all' && prop === 'fields') {
     newTextLabel = addOrRemoveTextLabels(value, textLabel, defaultTextLabel);
+  } else if (idx === 'all' && prop) {
+    newTextLabel = textLabel.map(tl => ({...tl, [prop]: value}));
   } else {
-    newTextLabel = updateTextLabelPropAndValue(idx, prop, value, newTextLabel);
+    // Older and converted Point labels can lack the optional angle field.
+    const allowMissingProp = oldLayer.type === LAYER_TYPES.point && prop === 'angleField';
+    newTextLabel = updateTextLabelPropAndValue(idx, prop, value, newTextLabel, allowMissingProp);
   }
   // update text label prop and value
   return layerConfigChangeUpdater(state, {
@@ -818,7 +1032,8 @@ export function layerDataIdChangeUpdater(
   }
   const idx = state.layers.findIndex(l => l.id === oldLayer.id);
 
-  let newLayer = oldLayer.updateLayerConfig({dataId});
+  // A different data source should start with its own dataset tooltip settings.
+  let newLayer = oldLayer.updateLayerConfig({dataId, tooltipFields: undefined});
 
   // this may happen when a layer is new (type: null and no columns) but it's not ready to be saved
   if (newLayer.isValidToSave()) {
@@ -837,6 +1052,27 @@ export function layerDataIdChangeUpdater(
     } else {
       newLayer = validated;
     }
+  } else {
+    // Layer is not valid to save (e.g. missing columns), but we still need to
+    // remap visual channel fields to the new dataset to avoid stale field references
+    // that point to rows beyond the new dataset's length
+    const newDatasetFields = state.datasets[dataId].fields;
+    const remappedFields: Record<string, any> = {};
+    Object.values(newLayer.visualChannels).forEach(({field: fieldKey}) => {
+      const currentField = newLayer.config[fieldKey];
+      if (currentField) {
+        const matched = newDatasetFields.find(f => f.name === currentField.name);
+        remappedFields[fieldKey] = matched || null;
+      }
+    });
+    if (Object.keys(remappedFields).length) {
+      newLayer = newLayer.updateLayerConfig(remappedFields);
+    }
+    // Validate field type compatibility — clears fields whose type is incompatible
+    // with the channel's supported field types (e.g. string field for a numeric scale)
+    Object.values(newLayer.visualChannels).forEach(({key}) => {
+      newLayer.validateVisualChannel(key);
+    });
   }
 
   newLayer = newLayer.updateLayerConfig({
@@ -879,13 +1115,44 @@ export function setInitialLayerConfig(layer, datasets, layerClasses): Layer {
       ...props[0],
       label: newLayer.config.label,
       dataId: newLayer.config.dataId,
-      isConfigActive: newLayer.config.isConfigActive
+      isConfigActive: newLayer.config.isConfigActive,
+      isVisible: newLayer.config.isVisible
     });
   }
   return typeof newLayer.setInitialLayerConfig === 'function'
     ? newLayer.setInitialLayerConfig(dataset)
     : newLayer;
 }
+/**
+ * Fit the map when the layer type dropdown gives an empty layer its first
+ * type and that layer already points at a dataset. Later type changes,
+ * programmatic `layerTypeChange`, and saved-config applies leave the camera
+ * alone. Gated by `enableFitBoundsOnManualLayer`.
+ */
+function maybeFitManualLayerBounds(
+  state: VisState,
+  oldLayer: Layer,
+  layer: Layer,
+  fitBounds?: boolean
+): VisState {
+  if (
+    !fitBounds ||
+    oldLayer.type ||
+    !layer.config.dataId ||
+    !getApplicationConfig().enableFitBoundsOnManualLayer
+  ) {
+    return state;
+  }
+  const bounds = findMapBounds([layer]);
+  if (!bounds) {
+    return state;
+  }
+  return withTask(
+    state,
+    ACTION_TASK_FIT_BOUNDS().map(() => fitMapBounds(bounds))
+  );
+}
+
 /**
  * Update layer type. Previews layer config will be copied if applicable.
  * @memberof visStateUpdaters
@@ -932,6 +1199,47 @@ export function layerTypeChangeUpdater(
       state.datasets,
       defaultLayerProps
     );
+
+    // Use Contour's palette when the source still has its default; retain customized palettes.
+    if (
+      newType === LAYER_TYPES.contour &&
+      oldLayer.type !== LAYER_TYPES.contour &&
+      isEqual(
+        oldLayer.config.visConfig.colorRange,
+        oldLayer.visConfigSettings.colorRange?.defaultValue
+      )
+    ) {
+      newLayer.updateLayerVisConfig({
+        colorRange: newLayer.visConfigSettings.colorRange.defaultValue
+      });
+    }
+
+    // Contour uses scalar thresholds as legend-label keys. When leaving Contour,
+    // retain only color-keyed labels while preserving the palette.
+    const colorRange = newLayer.config.visConfig.colorRange;
+    if (
+      oldLayer.type === LAYER_TYPES.contour &&
+      newType !== LAYER_TYPES.contour &&
+      colorRange?.colorLegends
+    ) {
+      newLayer.updateLayerVisConfig({
+        colorRange: {
+          ...colorRange,
+          colorLegends: Object.fromEntries(
+            Object.entries(colorRange.colorLegends).filter(([color]) => colorMaybeToRGB(color))
+          )
+        }
+      });
+    }
+
+    if (!AGGREGATION_COUNT_LAYER_TYPES.has(newType)) {
+      const textLabel = newLayer.config.textLabel.filter(label => !isPointCountLabel(label));
+      if (textLabel.length !== newLayer.config.textLabel.length) {
+        newLayer.updateLayerConfig({
+          textLabel: textLabel.length ? textLabel : [{...DEFAULT_TEXT_LABEL}]
+        });
+      }
+    }
     newLayer.updateLayerDomain(state.datasets);
   }
 
@@ -972,12 +1280,38 @@ export function layerTypeChangeUpdater(
   // update layerOrder with new id
   newState = {
     ...newState,
-    layerOrder: newState.layerOrder.map(layerId =>
-      layerId === oldLayer.id ? newLayer.id : layerId
-    )
+    layerOrder: replaceLayerEntryInLayerOrder(newState.layerOrder, oldLayer.id, newLayer.id)
   };
 
-  return newState;
+  return maybeFitManualLayerBounds(newState, oldLayer, layer, action.fitBounds);
+}
+
+/**
+ * Bind visual channel fields to the dataset field of the same name.
+ * `addDataToMap` and `layerVisualChannelConfigChange` often pass `{name, type}`
+ * or processor fields whose valueAccessor is not bound to the KeplerTable, which
+ * leaves strokeColorDomain at `[0, 1]` (kepler.gl #3061).
+ */
+function resolveVisualChannelFieldFromDataset(
+  newConfig: VisStateActions.LayerVisualChannelConfigChangeUpdaterAction['newConfig'],
+  dataset: KeplerTable | undefined,
+  visualChannel: Layer['visualChannels'][string] | undefined
+) {
+  if (!dataset || !visualChannel) {
+    return newConfig;
+  }
+  const incoming = newConfig[visualChannel.field];
+  if (!incoming || typeof incoming !== 'object' || !incoming.name) {
+    return newConfig;
+  }
+  const found = dataset.fields.find(fd => fd.name === incoming.name);
+  if (!found) {
+    return newConfig;
+  }
+  return {
+    ...newConfig,
+    [visualChannel.field]: found
+  };
 }
 
 /**
@@ -990,12 +1324,17 @@ export function layerVisualChannelChangeUpdater(
   state: VisState,
   action: VisStateActions.LayerVisualChannelConfigChangeUpdaterAction
 ): VisState {
-  const {oldLayer, newConfig, newVisConfig, channel} = action;
+  const {oldLayer, newVisConfig, channel} = action;
   if (!oldLayer.config.dataId) {
     return state;
   }
 
   const dataset = state.datasets[oldLayer.config.dataId];
+  const newConfig = resolveVisualChannelFieldFromDataset(
+    action.newConfig,
+    dataset,
+    oldLayer.visualChannels[channel]
+  );
 
   const idx = state.layers.findIndex(l => l.id === oldLayer.id);
   let newLayer = oldLayer.updateLayerConfig(newConfig);
@@ -1051,6 +1390,79 @@ export function layerVisualChannelChangeUpdater(
   return updateStateWithLayerAndData(updatedState, {layerData, layer, idx});
 }
 
+function updateJenksDomainsForVisConfig(
+  state: VisState,
+  layer: Layer,
+  dataId: Layer['config']['dataId'],
+  newVisConfig: VisStateActions.LayerVisConfigChangeUpdaterAction['newVisConfig']
+): void {
+  // Jenks breaks depend on the number of colors. Recalculate the domain when
+  // the color range of a Jenks channel changes.
+  if (dataId) {
+    const dataset = state.datasets[dataId];
+    if (dataset) {
+      Object.keys(layer.visualChannels).forEach(channelKey => {
+        const channel = layer.visualChannels[channelKey];
+        if (
+          channel?.scale &&
+          layer.config[channel.scale] === SCALE_TYPES.jenks &&
+          channel.range &&
+          Object.prototype.hasOwnProperty.call(newVisConfig, channel.range)
+        ) {
+          layer.updateLayerVisualChannel(dataset, channelKey);
+        }
+      });
+    }
+  }
+}
+
+function updateBitmapEditingForVisConfig(
+  state: VisState,
+  layer: Layer,
+  idx: number,
+  newVisConfig: VisStateActions.LayerVisConfigChangeUpdaterAction['newVisConfig']
+): VisState {
+  // Exclusive bitmap editing: when editBounds is turned on for one bitmap layer,
+  // turn it off for all other bitmap layers
+  if (layer.type === 'bitmap' && newVisConfig.editBounds === true) {
+    return {
+      ...state,
+      layers: state.layers.map((l, i) => {
+        if (i !== idx && l.type === 'bitmap' && l.config.visConfig.editBounds) {
+          return l.updateLayerConfig({
+            visConfig: {...l.config.visConfig, editBounds: false}
+          });
+        }
+        return l;
+      })
+    };
+  }
+
+  return state;
+}
+
+function clearChangedDonutInteractions(
+  state: VisState,
+  layer: Layer,
+  layerType: Layer['type'],
+  dataChanged: boolean
+): VisState {
+  // Donut picks cache aggregate values in category order. Retain them for
+  // label/color-only edits, but discard them when composition data changes.
+  if (layerType !== 'donut' || !dataChanged) return state;
+  return {
+    ...state,
+    clicked: layer.isLayerHovered(state.clicked) ? undefined : state.clicked,
+    hoverInfo: layer.isLayerHovered(state.hoverInfo) ? undefined : state.hoverInfo
+  };
+}
+
+function updateZarrAnimationForVisConfig(state: VisState, layer: Layer, props: string[]): VisState {
+  return layer.type === 'zarr' && props.some(p => p === 'zarrAxis' || p === 'zarrVariable')
+    ? updateAnimationDomain(state)
+    : state;
+}
+
 /**
  * Update layer `visConfig`
  * @memberof visStateUpdaters
@@ -1071,13 +1483,23 @@ export function layerVisConfigChangeUpdater(
 
   const newLayer = oldLayer.updateLayerConfig({visConfig: newVisConfig});
 
+  updateJenksDomainsForVisConfig(state, newLayer, oldLayer.config.dataId, action.newVisConfig);
+  const nextState = updateBitmapEditingForVisConfig(state, newLayer, idx, action.newVisConfig);
+
   if (newLayer.shouldCalculateLayerData(props)) {
-    const oldLayerData = state.layerData[idx];
-    const {layerData, layer} = calculateLayerData(newLayer, state, oldLayerData);
-    return updateStateWithLayerAndData(state, {layerData, layer, idx});
+    const oldLayerData = nextState.layerData[idx];
+    const {layerData, layer} = calculateLayerData(newLayer, nextState, oldLayerData);
+    const interactionState = clearChangedDonutInteractions(
+      nextState,
+      layer,
+      newLayer.type,
+      oldLayerData?.data !== layerData?.data
+    );
+    const updatedState = updateStateWithLayerAndData(interactionState, {layerData, layer, idx});
+    return updateZarrAnimationForVisConfig(updatedState, newLayer, props);
   }
 
-  return updateStateWithLayerAndData(state, {layer: newLayer, idx});
+  return updateStateWithLayerAndData(nextState, {layer: newLayer, idx});
 }
 
 /**
@@ -1134,18 +1556,42 @@ export function setFilterAnimationWindowUpdater<S extends VisState>(
     return state;
   }
 
-  const newFilter = {
-    ...filter,
-    animationWindow
-  };
+  const previousWindow = (filter as TimeRangeFilter).animationWindow;
+  let nextFilter = {...filter, animationWindow} as Filter;
+
+  // Entering or leaving interval playback snaps the window onto histogram bins.
+  if (
+    (filter.type === FILTER_TYPES.timeRange || filter.type === FILTER_TYPES.range) &&
+    (previousWindow === ANIMATION_WINDOW.interval || animationWindow === ANIMATION_WINDOW.interval)
+  ) {
+    const adjusted = adjustValueToAnimationWindow(
+      state,
+      nextFilter as TimeRangeFilter | RangeFilter,
+      getPlotBaseIndexByDataId(state.datasets, nextFilter, state.layers)
+    );
+    if (Array.isArray(adjusted.value) && adjusted.value.every(v => Number.isFinite(v))) {
+      nextFilter = adjusted;
+    }
+  }
+
+  if (filter.type === FILTER_TYPES.range) {
+    const filterIndex = state.filters.indexOf(filter);
+    return setFilterUpdater(
+      state,
+      setFilter(filterIndex, ['animationWindow', 'value'], [animationWindow, nextFilter.value])
+    );
+  }
 
   const newState = {
     ...state,
-    filters: swap_<Filter>(newFilter)(state.filters)
+    filters: swap_<Filter>(nextFilter)(state.filters)
   };
 
-  const newSyncTimelineMode = getSyncAnimationMode(newFilter as TimeRangeFilter);
+  if (filter.type !== FILTER_TYPES.timeRange) {
+    return newState;
+  }
 
+  const newSyncTimelineMode = getSyncAnimationMode(nextFilter as TimeRangeFilter);
   return setTimeFilterTimelineModeUpdater(newState, {id, mode: newSyncTimelineMode});
 }
 
@@ -1178,6 +1624,35 @@ export function applyFilterConfigUpdater(
     state,
     setFilter(filterIndex, Object.keys(changed), Object.values(changed))
   );
+}
+
+function updateFilterPlotsAfterFiltering<S extends VisState>(
+  state: S,
+  affectedDatasetIds: string[],
+  updatedFilterIndex?: number
+): S {
+  const filters = state.filters.map((filter, filterIndex) => {
+    if (filterIndex === updatedFilterIndex) {
+      return updateFilterPlot(state.datasets, filter, undefined, state.layers);
+    }
+
+    const shouldRefreshNumericPlot =
+      filter.type === FILTER_TYPES.range &&
+      (!isSideFilter(filter) || filter.plotType?.type === PLOT_TYPES.lineChart);
+    if (filter.type !== FILTER_TYPES.timeRange && !shouldRefreshNumericPlot) {
+      return filter;
+    }
+
+    const sharedDatasetIds = filter.dataId.filter(dataId => affectedDatasetIds.includes(dataId));
+    if (!sharedDatasetIds.length) {
+      return filter;
+    }
+
+    const invalidatedFilter = sharedDatasetIds.reduce(removeFilterPlot, filter);
+    return updateFilterPlot(state.datasets, invalidatedFilter, undefined, state.layers);
+  });
+
+  return set(['filters'], filters, state);
 }
 
 /**
@@ -1240,8 +1715,9 @@ export function setFilterUpdater<S extends VisState>(
   newState = set(['filters', idx], newFilter, newState);
 
   // filter data
+  const affectedDatasetIds = uniq(datasetIdsToFilter);
   const filteredDatasets = applyFiltersToDatasets(
-    uniq(datasetIdsToFilter),
+    affectedDatasetIds,
     newState.datasets,
     newState.filters,
     newState.layers
@@ -1249,10 +1725,9 @@ export function setFilterUpdater<S extends VisState>(
 
   newState = set(['datasets'], filteredDatasets, newState);
 
-  // need to update filterPlot after filter Dataset for plot to update on filtered result
-  const filterWithPLot = updateFilterPlot(newState.datasets, newState.filters[idx]);
-
-  newState = set(['filters', idx], filterWithPLot, newState);
+  // Update plots after filtering so they use the latest filtered indexes.
+  // Other time filters need their cached bins invalidated for shared datasets.
+  newState = updateFilterPlotsAfterFiltering(newState, affectedDatasetIds, idx);
 
   // dataId is an array
   // pass only the dataset we need to update
@@ -1266,9 +1741,91 @@ export function setFilterUpdater<S extends VisState>(
   return newState;
 }
 
-function _updateFilterDataIdAtValueIndex(filter, valueIndex, value, datasets) {
+function _updateFilterDataIdAtValueIndex(filter, valueIndex, value, datasets, filters) {
+  const currentDataId = filter.dataId[valueIndex];
+  if (currentDataId && value && filter.dataId.length > 1) {
+    const fieldName = filter.name[valueIndex];
+    const endFieldName = toArray(filter.endName)[valueIndex];
+    const previousValue = filter.value;
+    const nextDataIds = filter.dataId.slice();
+    nextDataIds[valueIndex] = value;
+
+    let nextFilter = removeFilterPlot(filter, currentDataId);
+    nextFilter = set(['dataId'], nextDataIds, nextFilter);
+
+    for (const prop of ['gpuChannel', 'gpuEndChannel']) {
+      if (Array.isArray(nextFilter[prop])) {
+        const nextChannels = nextFilter[prop].slice();
+        nextChannels[valueIndex] = undefined;
+        nextFilter = set([prop], nextChannels, nextFilter);
+      }
+    }
+
+    const dataset = datasets[value];
+    const field = dataset?.fields.find(candidate => candidate.name === fieldName);
+    const canRebindField =
+      field && (!filter.fieldType || areFilterFieldTypesCompatible(filter.fieldType, field.type));
+    const {filter: reboundFilter} = canRebindField
+      ? applyFilterFieldName(nextFilter, datasets, value, fieldName, valueIndex, {
+          mergeDomain: true
+        })
+      : {filter: null};
+
+    if (reboundFilter) {
+      nextFilter = reboundFilter;
+    } else {
+      const nextNames = nextFilter.name.slice();
+      const nextFieldIdx = nextFilter.fieldIdx.slice();
+      nextNames[valueIndex] = '';
+      nextFieldIdx[valueIndex] = -1;
+      nextFilter = {
+        ...nextFilter,
+        name: nextNames,
+        fieldIdx: nextFieldIdx,
+        gpu: false
+      };
+    }
+
+    if (endFieldName && nextFilter.type === FILTER_TYPES.timeRange) {
+      const {filter: reboundEndFilter} = applyTimeFilterEndFieldName(
+        nextFilter,
+        datasets,
+        value,
+        endFieldName,
+        valueIndex
+      );
+      if (reboundEndFilter) {
+        nextFilter = reboundEndFilter;
+      } else {
+        const {filter: clearedEndFilter} = applyTimeFilterEndFieldName(
+          nextFilter,
+          datasets,
+          value,
+          null,
+          valueIndex
+        );
+        nextFilter = clearedEndFilter || nextFilter;
+      }
+    }
+
+    const domainSteps = mergeFilterDomain(nextFilter, datasets);
+    nextFilter = {
+      ...nextFilter,
+      ...(domainSteps ? {domain: domainSteps.domain, step: domainSteps.step} : {})
+    };
+
+    if (nextFilter.gpu) {
+      nextFilter = assignGpuChannel(setFilterGpuMode(nextFilter, filters), filters);
+    }
+
+    return {
+      ...nextFilter,
+      value: adjustValueToFilterDomain(previousValue, nextFilter)
+    };
+  }
+
   let newFilter = filter;
-  if (filter.dataId[valueIndex]) {
+  if (currentDataId) {
     // if dataId already exist
     newFilter = _removeFilterDataIdAtValueIndex(filter, valueIndex, datasets);
   }
@@ -1292,7 +1849,16 @@ function _removeFilterDataIdAtValueIndex(filter, valueIndex, datasets) {
     filter = removeFilterPlot(filter, dataId);
   }
 
-  for (const prop of ['dataId', 'name', 'fieldIdx', 'gpuChannel']) {
+  for (const prop of [
+    'dataId',
+    'name',
+    'fieldIdx',
+    'gpuChannel',
+    'endName',
+    'endFieldIdx',
+    'endMappedValue',
+    'gpuEndChannel'
+  ]) {
     if (Array.isArray(filter[prop])) {
       const nextVal = filter[prop].slice();
       nextVal.splice(valueIndex, 1);
@@ -1327,7 +1893,13 @@ function _updateFilterProp(state, filter, prop, value, valueIndex, datasetIds?) 
     // 2. Add a new dataset id
     case FILTER_UPDATER_PROPS.dataId: {
       const oldDataId = [...filter.dataId];
-      filter = _updateFilterDataIdAtValueIndex(filter, valueIndex, value, state.datasets);
+      filter = _updateFilterDataIdAtValueIndex(
+        filter,
+        valueIndex,
+        value,
+        state.datasets,
+        state.filters
+      );
       datasetIdsToFilter = uniq([...oldDataId, ...filter.dataId]);
       break;
     }
@@ -1342,7 +1914,7 @@ function _updateFilterProp(state, filter, prop, value, valueIndex, datasetIds?) 
         datasetId,
         value,
         valueIndex,
-        {mergeDomain: valueIndex > 0}
+        {mergeDomain: filter.dataId.length > 1}
       );
       if (updatedFilter) {
         filter = updatedFilter;
@@ -1357,6 +1929,49 @@ function _updateFilterProp(state, filter, prop, value, valueIndex, datasetIds?) 
         datasetIdsToFilter = updatedFilter.dataId;
       }
       // only filter the current dataset
+      break;
+    }
+
+    case FILTER_UPDATER_PROPS.endName: {
+      const datasetId = filter.dataId[valueIndex];
+      const {filter: updatedFilter, dataset: newDataset} = applyTimeFilterEndFieldName(
+        filter,
+        state.datasets,
+        datasetId,
+        value,
+        valueIndex
+      );
+      if (updatedFilter) {
+        filter = updatedFilter;
+        filter = setFilterGpuMode(filter, state.filters);
+        filter = filter.gpu
+          ? assignGpuChannel(filter, state.filters)
+          : {...filter, gpuChannel: undefined, gpuEndChannel: undefined};
+        state = set(['datasets', datasetId], newDataset, state);
+        filter = removeFilterPlot(filter, datasetId);
+        datasetIdsToFilter = updatedFilter.dataId;
+      }
+      break;
+    }
+
+    case 'inverted': {
+      const supportsInversion = filter.dataId.every(
+        datasetId => !state.datasets[datasetId]?.disableDataOperation
+      );
+      filter = {
+        ...filter,
+        inverted: supportsInversion && Boolean(value)
+      };
+      if (filter.inverted) {
+        // GPU range tests can only keep values inside the window.
+        filter = disableGpuIfInverted(filter);
+      } else if (filterTypeUsesGpu(filter.type)) {
+        filter = assignGpuChannel(
+          setFilterGpuMode({...filter, gpu: true}, state.filters),
+          state.filters
+        );
+      }
+      datasetIdsToFilter = [...filter.dataId];
       break;
     }
 
@@ -1425,10 +2040,18 @@ export const setFilterPlotUpdater = (
     return state;
   }
   let newFilter = state.filters[idx];
+  const previousNumericInterval = newFilter.plotType?.numericInterval;
 
   for (const prop in newProp) {
     if (prop === 'plotType') {
-      newFilter = pick_('plotType')(merge_(newProp.plotType))(newFilter);
+      let plotTypeUpdate = newProp.plotType;
+      if (plotTypeUpdate && Object.prototype.hasOwnProperty.call(plotTypeUpdate, 'groupBy')) {
+        plotTypeUpdate = {
+          ...plotTypeUpdate,
+          groupBy: mergePlotGroupBy(newFilter.plotType?.groupBy, plotTypeUpdate.groupBy)
+        };
+      }
+      newFilter = pick_('plotType')(merge_(plotTypeUpdate))(newFilter);
     } else if (prop === 'yAxis') {
       const chartType = newProp.yAxis ? PLOT_TYPES.lineChart : PLOT_TYPES.histogram;
 
@@ -1436,12 +2059,36 @@ export const setFilterPlotUpdater = (
     }
   }
 
-  newFilter = updateFilterPlot(state.datasets, newFilter);
+  const numericIntervalChanged =
+    newFilter.type === FILTER_TYPES.range &&
+    newFilter.plotType?.numericInterval !== previousNumericInterval;
+  if (numericIntervalChanged) {
+    newFilter = {...(newFilter as RangeFilter), bins: undefined, lineChart: undefined};
+  }
 
-  return {
+  newFilter = updateFilterPlot(state.datasets, newFilter, undefined, state.layers);
+
+  const newState = {
     ...state,
     filters: state.filters.map((f, i) => (i === idx ? newFilter : f))
   };
+
+  if (
+    numericIntervalChanged &&
+    newFilter.type === FILTER_TYPES.range &&
+    newFilter.animationWindow === ANIMATION_WINDOW.interval
+  ) {
+    const adjusted = adjustValueToAnimationWindow(
+      newState,
+      newFilter as RangeFilter,
+      getPlotBaseIndexByDataId(newState.datasets, newFilter, newState.layers)
+    );
+    if (Array.isArray(adjusted.value) && adjusted.value.every(Number.isFinite)) {
+      return setFilterUpdater(newState, {idx, prop: 'value', value: adjusted.value});
+    }
+  }
+
+  return newState;
 };
 
 /**
@@ -1653,7 +2300,7 @@ export const updateLayerAnimationSpeedUpdater = (
 };
 
 /**
- * Show larger time filter at bottom for time playback (apply to time filter only)
+ * Move a filter between the sidebar and the floating widget.
  * @memberof visStateUpdaters
  * @public
  */
@@ -1663,21 +2310,33 @@ export const setFilterViewUpdater = (
 ) => {
   const {view, idx} = action;
   const shouldResetOtherFiltersView = view === FILTER_VIEW_TYPES.enlarged;
+  const shouldPauseOtherFilters =
+    shouldResetOtherFiltersView && state.filters[idx]?.type === FILTER_TYPES.multiSelect;
+  const filters = state.filters.map((f, i) =>
+    i === idx
+      ? {
+          ...f,
+          view
+        }
+      : shouldResetOtherFiltersView
+      ? {
+          ...f,
+          view: FILTER_VIEW_TYPES.side,
+          // A floating category replaces the timeline and its playback controls.
+          ...(shouldPauseOtherFilters && f.isAnimating ? {isAnimating: false} : {})
+        }
+      : f
+  );
+
+  const openedFilter = filters[idx];
+  if (view === FILTER_VIEW_TYPES.enlarged && openedFilter?.type === FILTER_TYPES.range) {
+    const invalidatedFilter = toArray(openedFilter.dataId).reduce(removeFilterPlot, openedFilter);
+    filters[idx] = updateFilterPlot(state.datasets, invalidatedFilter, undefined, state.layers);
+  }
+
   return {
     ...state,
-    filters: state.filters.map((f, i) =>
-      i === idx
-        ? {
-            ...f,
-            view
-          }
-        : shouldResetOtherFiltersView
-        ? {
-            ...f,
-            view: FILTER_VIEW_TYPES.side
-          }
-        : f
-    )
+    filters
   };
 };
 
@@ -1716,31 +2375,29 @@ export const toggleFilterFeatureUpdater = (
  */
 export const removeFilterUpdater = (
   state: VisState,
-  action: VisStateActions.RemoveFilterUpdaterAction
-): VisState => {
-  const {idx} = action;
-  const {dataId, id} = state.filters[idx];
+  {idx}: VisStateActions.RemoveFilterUpdaterAction
+): VisState => refreshAfterFilterRemoval(chartFilters.removeFilterSelection(state, idx));
 
-  const newFilters = [
-    ...state.filters.slice(0, idx),
-    ...state.filters.slice(idx + 1, state.filters.length)
-  ];
-
+function refreshAfterFilterRemoval<S extends VisState>(change: chartFilters.FilterRemoval<S>): S {
+  const {state, removed, newFilters} = change;
+  if (!removed.length) {
+    return state;
+  }
+  const dataId =
+    removed.length === 1 ? removed[0].dataId : uniq(removed.flatMap(filter => filter.dataId));
   const filteredDatasets = applyFiltersToDatasets(dataId, state.datasets, newFilters, state.layers);
-  const newEditor =
-    getFilterIdInFeature(state.editor.selectedFeature) === id
-      ? {
-          ...state.editor,
-          selectedFeature: null
-        }
-      : state.editor;
+  const selectedFilterId = getFilterIdInFeature(state.editor.selectedFeature);
+  const newEditor = removed.some(filter => filter.id === selectedFilterId)
+    ? {...state.editor, selectedFeature: null}
+    : state.editor;
 
   let newState = set(['filters'], newFilters, state);
   newState = set(['datasets'], filteredDatasets, newState);
+  newState = updateFilterPlotsAfterFiltering(newState, dataId);
   newState = set(['editor'], newEditor, newState);
 
   return updateAllLayerDomainData(newState, dataId, undefined);
-};
+}
 
 /**
  * Add a new layer
@@ -1814,18 +2471,29 @@ export function removeLayerUpdater<T extends VisState>(
 
   const {layers, layerData, layerOrder, clicked, hoverInfo} = state;
   const layerToRemove = layers[idx];
+  const interactionConfig = state.interactionConfig
+    ? removeLayerFromZoomOpacity(state.interactionConfig, layerToRemove.id)
+    : state.interactionConfig;
   const newState = {
     ...state,
     layers: filterOutById(layerToRemove.id)(layers),
     layerData: removeElementAtIndex(idx)(layerData),
-    layerOrder: layerOrder.filter(layerId => layerId !== layerToRemove.id),
+    layerOrder: removeElementFromLayerOrder(layerOrder, layerToRemove.id),
     clicked: layerToRemove.isLayerHovered(clicked) ? undefined : clicked,
     hoverInfo: layerToRemove.isLayerHovered(hoverInfo) ? undefined : hoverInfo,
-    splitMaps: removeLayerFromSplitMaps(state.splitMaps, layerToRemove)
+    splitMaps: removeLayerFromSplitMaps(state.splitMaps, layerToRemove),
+    // Only replace interactionConfig when a controller actually listed this layer.
+    // Partial test states omit it, and adding the key would change that shape.
+    ...(interactionConfig !== state.interactionConfig ? {interactionConfig} : {})
     // TODO: update filters, create helper to remove layer form filter (remove layerid and dataid) if mapped
   };
 
-  return updateAnimationDomain(newState);
+  return updateAnimationDomain(
+    removeChartsAndFilters(
+      newState,
+      chart => isLayerChartConfig(chart) && chart.layerId === layerToRemove.id
+    )
+  );
 }
 
 /**
@@ -1840,6 +2508,274 @@ export const reorderLayerUpdater = (
   ...state,
   layerOrder: order
 });
+
+/**
+ * Add a new layer group
+ * @memberof visStateUpdaters
+ * @public
+ */
+export const addLayerGroupUpdater = (
+  state: VisState,
+  action: VisStateActions.AddLayerGroupUpdaterAction
+): VisState => {
+  const layerGroup = getNewLayerGroup(action);
+  let newLayerOrder = [...state.layerOrder];
+
+  if (action.layerOrder) {
+    action.layerOrder.forEach(layerId => {
+      newLayerOrder = removeElementFromLayerOrder(newLayerOrder, layerId as string);
+    });
+  }
+
+  return {
+    ...state,
+    layerOrder: addLayerOrGroupToLayerOrder(newLayerOrder, layerGroup)
+  };
+};
+
+/**
+ * Remove a layer group and all layers within it
+ * @memberof visStateUpdaters
+ * @public
+ */
+export const removeLayerGroupUpdater = (
+  state: VisState,
+  action: VisStateActions.RemoveLayerGroupUpdaterAction
+): VisState => {
+  const {id} = action;
+  const layerGroupToRemove = getLayerGroupFromLayerOrder(state.layerOrder, id);
+  if (!layerGroupToRemove) {
+    return state;
+  }
+
+  const layerIdsToRemove = getFlatLayerOrder(layerGroupToRemove.layerOrder);
+  let newState = {...state};
+
+  layerIdsToRemove.forEach(layerId => {
+    const idx = newState.layers.findIndex(l => l.id === layerId);
+    if (idx >= 0) {
+      newState = removeLayerUpdater(newState, {id: layerId});
+    }
+  });
+
+  const newLayerOrder = removeElementFromLayerOrder(newState.layerOrder, layerGroupToRemove);
+  return {
+    ...newState,
+    layerOrder: newLayerOrder
+  };
+};
+
+// Keep the pre-toggle choices on the live group only. Saved maps keep their existing format.
+const hiddenBeforeGroupToggle = Symbol('hiddenBeforeGroupToggle');
+
+/**
+ * Update a layer group (label, visibility, layer membership)
+ * @memberof visStateUpdaters
+ * @public
+ */
+export const updateLayerGroupUpdater = (
+  state: VisState,
+  action: VisStateActions.UpdateLayerGroupUpdaterAction
+): VisState => {
+  const {id, options} = action;
+  const layerGroup = getLayerGroupFromLayerOrder(state.layerOrder, id);
+  if (!layerGroup) {
+    return state;
+  }
+
+  let newState = {...state};
+
+  if (options.layerOrder) {
+    newState.layerOrder = [...layerGroup.layerOrder, ...newState.layerOrder];
+    options.layerOrder.forEach(layerId => {
+      newState.layerOrder = removeElementFromLayerOrder(newState.layerOrder, layerId as string);
+    });
+  }
+
+  const newLayerGroup: typeof layerGroup & {[hiddenBeforeGroupToggle]?: string[]} = {
+    ...layerGroup,
+    ...options
+  };
+
+  if (newLayerGroup.isVisible !== layerGroup.isVisible) {
+    const layerIds = new Set(getFlatLayerOrder(newLayerGroup.layerOrder));
+    if (newLayerGroup.isVisible) {
+      for (const id of newLayerGroup[hiddenBeforeGroupToggle] ?? []) {
+        layerIds.delete(id);
+      }
+      delete newLayerGroup[hiddenBeforeGroupToggle];
+    } else {
+      newLayerGroup[hiddenBeforeGroupToggle] = state.layers
+        .filter(layer => layerIds.has(layer.id) && !layer.config.isVisible)
+        .map(layer => layer.id);
+    }
+
+    newState = newState.layers.reduce((acc, layer) => {
+      if (layerIds.has(layer.id)) {
+        return layerConfigChangeUpdater(acc, {
+          oldLayer: layer,
+          newConfig: {isVisible: newLayerGroup.isVisible}
+        });
+      }
+      return acc;
+    }, newState);
+  }
+
+  const newLayerOrder = updateLayerGroupInLayerOrder(newState.layerOrder, newLayerGroup);
+  return {
+    ...newState,
+    layerOrder: newLayerOrder
+  };
+};
+
+/**
+ * Add a layer to a layer group
+ * @memberof visStateUpdaters
+ * @public
+ */
+export const addLayerToLayerGroupUpdater = (
+  state: VisState,
+  action: VisStateActions.AddLayerToLayerGroupUpdaterAction
+): VisState => {
+  const {layerGroupId, layerId} = action;
+  const layerGroup = getLayerGroupFromLayerOrder(state.layerOrder, layerGroupId);
+  const layer = state.layers.find(l => l.id === layerId);
+  if (!layerGroup || !layer) {
+    return state;
+  }
+
+  if (layerGroup.layerOrder.find(entry => entry === layerId)) {
+    return state;
+  }
+
+  const newGroupLayerOrder = addLayerOrGroupToLayerOrder(layerGroup.layerOrder, layerId);
+  return updateLayerGroupUpdater(state, {
+    id: layerGroupId,
+    options: {layerOrder: newGroupLayerOrder}
+  });
+};
+
+/**
+ * Remove a layer from a layer group
+ * @memberof visStateUpdaters
+ * @public
+ */
+export const removeLayerFromLayerGroupUpdater = (
+  state: VisState,
+  action: VisStateActions.RemoveLayerFromLayerGroupUpdaterAction
+): VisState => {
+  const {layerGroupId, layerId} = action;
+  const layerGroup = getLayerGroupFromLayerOrder(state.layerOrder, layerGroupId);
+  if (!layerGroup) {
+    return state;
+  }
+
+  const newLayerGroupOrder = removeElementFromLayerOrder(layerGroup.layerOrder, layerId);
+  return updateLayerGroupUpdater(state, {
+    id: layerGroupId,
+    options: {layerOrder: newLayerGroupOrder}
+  });
+};
+
+/**
+ * Swap layer order entries between root and groups
+ * @memberof visStateUpdaters
+ * @public
+ */
+// eslint-disable-next-line complexity
+export const swapLayerOrderEntriesUpdater = (
+  state: VisState,
+  action: VisStateActions.SwapLayerOrderEntriesUpdaterAction
+): VisState => {
+  const {originLayerId, destinationLayerId, originLayerGroupId, destinationLayerGroupId} = action;
+
+  if (!originLayerGroupId && !destinationLayerGroupId) {
+    const originIndex = state.layerOrder.findIndex(entry =>
+      typeof entry === 'string' ? entry === originLayerId : entry.id === originLayerId
+    );
+    if (destinationLayerId && originIndex !== -1) {
+      const destinationIndex = state.layerOrder.findIndex(entry =>
+        typeof entry === 'string' ? entry === destinationLayerId : entry.id === destinationLayerId
+      );
+      if (destinationIndex !== -1) {
+        const newLayerOrder = arrayMove(state.layerOrder, originIndex, destinationIndex);
+        return {...state, layerOrder: newLayerOrder};
+      }
+    }
+  }
+
+  if (originLayerGroupId && !destinationLayerGroupId) {
+    let newLayerOrder = removeElementFromLayerOrder(state.layerOrder, originLayerId);
+    if (destinationLayerId) {
+      const destinationIndex = newLayerOrder.findIndex(entry =>
+        typeof entry === 'string' ? entry === destinationLayerId : false
+      );
+      newLayerOrder.splice(destinationIndex === -1 ? 0 : destinationIndex, 0, originLayerId);
+    } else {
+      newLayerOrder = [...newLayerOrder, originLayerId];
+    }
+    return {...state, layerOrder: newLayerOrder};
+  }
+
+  if (originLayerGroupId && destinationLayerGroupId) {
+    if (originLayerGroupId === destinationLayerGroupId) {
+      const layerGroup = getLayerGroupFromLayerOrder(state.layerOrder, originLayerGroupId);
+      if (!layerGroup) return state;
+      const originIndex = layerGroup.layerOrder.findIndex(entry =>
+        typeof entry === 'string' ? entry === originLayerId : entry.id === originLayerId
+      );
+      if (originIndex === -1) return state;
+      if (destinationLayerId) {
+        const destIndex = layerGroup.layerOrder.findIndex(entry =>
+          typeof entry === 'string' ? entry === destinationLayerId : entry.id === destinationLayerId
+        );
+        if (destIndex === -1) return state;
+        const newGroupLayerOrder = arrayMove(layerGroup.layerOrder, originIndex, destIndex);
+        const newLayerOrder = updateLayerGroupInLayerOrder(state.layerOrder, {
+          ...layerGroup,
+          layerOrder: newGroupLayerOrder
+        });
+        return {...state, layerOrder: newLayerOrder};
+      }
+      return state;
+    }
+
+    // Cross-group move: remove from origin, then add to destination
+    const layerOrder = removeElementFromLayerOrder(state.layerOrder, originLayerId);
+    let newState = addLayerToLayerGroupUpdater(
+      {...state, layerOrder},
+      {layerId: originLayerId, layerGroupId: destinationLayerGroupId}
+    );
+
+    if (destinationLayerId) {
+      const layerGroup = getLayerGroupFromLayerOrder(newState.layerOrder, destinationLayerGroupId);
+      if (!layerGroup) return state;
+      const originIndex = layerGroup.layerOrder.findIndex(entry => entry === originLayerId);
+      const destIndex = layerGroup.layerOrder.findIndex(entry => entry === destinationLayerId);
+      if (originIndex !== -1 && destIndex !== -1) {
+        const newGroupLayerOrder = arrayMove(layerGroup.layerOrder, originIndex, destIndex);
+        newState = {
+          ...newState,
+          layerOrder: updateLayerGroupInLayerOrder(newState.layerOrder, {
+            ...layerGroup,
+            layerOrder: newGroupLayerOrder
+          })
+        };
+      }
+    }
+    return newState;
+  }
+
+  if (!originLayerGroupId && destinationLayerGroupId) {
+    const layerOrder = removeElementFromLayerOrder(state.layerOrder, originLayerId);
+    return addLayerToLayerGroupUpdater(
+      {...state, layerOrder},
+      {layerId: originLayerId, layerGroupId: destinationLayerGroupId}
+    );
+  }
+
+  return state;
+};
 
 /**
  * duplicate layer
@@ -1862,7 +2798,7 @@ export const duplicateLayerUpdater = (
   const {layers} = state;
   const original = layers[idx];
 
-  const originalLayerOrderIdx = state.layerOrder.findIndex(lid => lid === original.id);
+  const originalLayerOrderIdx = getIndexFromLayerEntryId(state.layerOrder, original.id);
   let newLabel = `Copy of ${original.config.label}`;
   let postfix = 0;
   // eslint-disable-next-line no-loop-func
@@ -1884,14 +2820,27 @@ export const duplicateLayerUpdater = (
   let nextState = addLayerUpdater(state, {config: loadedLayer});
   // retrieve newly created layer
   const newLayer = nextState.layers[nextState.layers.length - 1];
-  // update layer order with newLyaer.id
-  const newLayerOrder = arrayInsert(
-    nextState.layerOrder.slice(1, nextState.layerOrder.length),
-    originalLayerOrderIdx,
-    newLayer.id
-  );
 
-  nextState = reorderLayerUpdater(nextState, {order: newLayerOrder});
+  // Check if the original layer is inside a group
+  const parentGroup = findParentGroupForLayer(state.layerOrder, original.id);
+
+  if (parentGroup) {
+    // Layer is inside a group - remove the prepended id from root and insert into the group
+    const layerOrderWithoutPrepended = nextState.layerOrder.slice(1);
+    const idxInGroup = parentGroup.layerOrder.findIndex(e => e === original.id);
+    const newGroupLayerOrder = arrayInsert(parentGroup.layerOrder, idxInGroup, newLayer.id);
+    const updatedGroup = {...parentGroup, layerOrder: newGroupLayerOrder};
+    const newLayerOrder = updateLayerGroupInLayerOrder(layerOrderWithoutPrepended, updatedGroup);
+    nextState = reorderLayerUpdater(nextState, {order: newLayerOrder});
+  } else {
+    // Layer is at root level - use original index-based insertion
+    const newLayerOrder = arrayInsert(
+      nextState.layerOrder.slice(1, nextState.layerOrder.length),
+      originalLayerOrderIdx,
+      newLayer.id
+    );
+    nextState = reorderLayerUpdater(nextState, {order: newLayerOrder});
+  }
 
   return updateAnimationDomain(nextState);
 };
@@ -1910,6 +2859,26 @@ export const addEffectUpdater = (
     state.effects.some(effect => effect.type === LIGHT_AND_SHADOW_EFFECT.type)
   ) {
     Console.warn(`Can't add more than one ${LIGHT_AND_SHADOW_EFFECT.name} effect`);
+    return state;
+  }
+
+  if (
+    action.config?.type === DISTANCE_FOG_TYPE &&
+    state.effects.some(
+      effect => effect.type === DISTANCE_FOG_TYPE || effect.type === SURFACE_FOG_TYPE
+    )
+  ) {
+    Console.warn("Can't add more than one fog effect");
+    return state;
+  }
+
+  if (
+    action.config?.type === SURFACE_FOG_TYPE &&
+    state.effects.some(
+      effect => effect.type === SURFACE_FOG_TYPE || effect.type === DISTANCE_FOG_TYPE
+    )
+  ) {
+    Console.warn("Can't add more than one fog effect");
     return state;
   }
 
@@ -1994,6 +2963,22 @@ export const updateEffectUpdater = (
     );
   }
 
+  const effect = state.effects[idx];
+  const nextParams = props.parameters;
+  // A timestamp-only no-op still used to allocate a new visState (setProps
+  // mutates in place). That retriggered nested react-redux connect subscribers
+  // while dragging the Light & Shadow day-time slider until React threw
+  // "Maximum update depth exceeded".
+  if (
+    nextParams &&
+    Object.keys(props).length === 1 &&
+    Object.keys(nextParams).length === 1 &&
+    nextParams.timestamp != null &&
+    nextParams.timestamp === effect.parameters.timestamp
+  ) {
+    return state;
+  }
+
   const newEffects = [...state.effects];
   newEffects[idx].setProps(props);
 
@@ -2001,6 +2986,416 @@ export const updateEffectUpdater = (
     ...state,
     effects: newEffects,
     effectOrder
+  };
+};
+
+function isLayerChartConfig(chart: ChartConfig): chart is LayerChartConfig {
+  return chart.type === 'layerChart';
+}
+
+function mergeChartConfig(chart: ChartConfig, props: Partial<ChartConfig>): ChartConfig {
+  return {
+    ...chart,
+    ...props,
+    display: {
+      ...chart.display,
+      ...(props.display || {})
+    },
+    chartDisplay: {
+      ...chart.chartDisplay,
+      ...((props as ChartConfig).chartDisplay || {})
+    }
+  } as ChartConfig;
+}
+
+function axisFieldIfPresent<T extends {field?: {name: string} | null; title?: string | null}>(
+  axis: T | undefined,
+  fieldNames: Set<string>
+): T | undefined {
+  if (!axis?.field?.name || fieldNames.has(axis.field.name)) {
+    return axis;
+  }
+  return {...axis, field: null, title: null};
+}
+
+function dropMissingChartFields(
+  chart: ChartConfig,
+  dataset: {fields?: {name: string}[]} | undefined
+): ChartConfig {
+  const fieldNames = new Set((dataset?.fields || []).map(field => field.name));
+  const next = chart as ChartConfig & {
+    xAxis?: {field?: {name: string} | null};
+    yAxis?: {field?: {name: string} | null};
+    axis?: {field?: {name: string} | null};
+    groupBy?: {field?: {name: string} | null};
+    value?: {field?: {name: string} | null};
+  };
+  return mergeChartConfig(chart, {
+    xAxis: axisFieldIfPresent(next.xAxis, fieldNames),
+    yAxis: axisFieldIfPresent(next.yAxis, fieldNames),
+    axis: axisFieldIfPresent(next.axis, fieldNames),
+    groupBy: axisFieldIfPresent(next.groupBy, fieldNames),
+    value: axisFieldIfPresent(next.value, fieldNames)
+  } as Partial<ChartConfig>);
+}
+
+function removeChartsAndFilters<T extends VisState>(
+  state: T,
+  shouldRemove: (chart: ChartConfig) => boolean
+): T {
+  const charts = state.charts || [];
+  const removed = charts.filter(shouldRemove);
+  if (!removed.length) {
+    return state;
+  }
+  const removedIds = new Set(removed.map(chart => chart.id));
+  const nextState = {
+    ...state,
+    charts: charts.filter(chart => !removedIds.has(chart.id))
+  };
+  return refreshAfterFilterRemoval(chartFilters.removeChartFilters(nextState, removed));
+}
+
+/**
+ * Add a chart
+ * @memberof visStateUpdaters
+ * @public
+ */
+export const addChartUpdater = (
+  state: VisState,
+  {chart}: VisStateActions.AddChartUpdaterAction
+): VisState => {
+  if (!chart?.id) {
+    return state;
+  }
+  if ((state.charts || []).some(existing => existing.id === chart.id)) {
+    return state;
+  }
+  return {
+    ...state,
+    charts: [
+      ...(state.charts || []).map(existing => ({
+        ...existing,
+        display: {
+          ...existing.display,
+          isConfigActive: false,
+          isJsonEditorActive: false
+        }
+      })),
+      {
+        ...chart,
+        display: {
+          ...chart.display,
+          isConfigActive: chart.display?.isConfigActive ?? false
+        }
+      }
+    ]
+  };
+};
+
+/**
+ * Update a chart
+ * @memberof visStateUpdaters
+ * @public
+ */
+export const updateChartUpdater = (
+  state: VisState,
+  {id, props}: VisStateActions.UpdateChartUpdaterAction
+): VisState => {
+  const idx = (state.charts || []).findIndex(chart => chart.id === id);
+  if (idx < 0) {
+    return state;
+  }
+  const prev = state.charts[idx];
+  const dataIdChanged = props.dataId !== undefined && props.dataId !== prev.dataId;
+  const layerIdChanged =
+    isLayerChartConfig(prev) &&
+    typeof (props as LayerChartConfig).layerId === 'string' &&
+    (props as LayerChartConfig).layerId !== prev.layerId;
+  let next = mergeChartConfig(prev, props);
+  if (dataIdChanged || layerIdChanged) {
+    const dataId = next.dataId || undefined;
+    next = dropMissingChartFields(next, dataId ? state.datasets[dataId] : undefined);
+    if (next.crossFilter?.enabled) {
+      next = mergeChartConfig(next, {
+        crossFilter: {...next.crossFilter, enabled: false, value: {}, fieldNames: {}}
+      });
+    }
+  }
+  return refreshAfterFilterRemoval(chartFilters.updateChartSelection(state, idx, next));
+};
+
+/**
+ * Remove a chart and any cross-filter it owns
+ * @memberof visStateUpdaters
+ * @public
+ */
+export const removeChartUpdater = (
+  state: VisState,
+  {id}: VisStateActions.RemoveChartUpdaterAction
+): VisState => removeChartsAndFilters(state, chart => chart.id === id);
+
+// ANNOTATION UPDATERS
+
+function makeNewAnnotation(config?: AnnotationPropsPartial): Annotation {
+  const labelBackground = normalizeAnnotationLabelBackground(config?.labelBackground);
+  const propertyTransitions = normalizeLayerPropertyTransitions(config?.propertyTransitions);
+  const kind = config?.kind ?? INITIAL_ANNOTATION_KIND;
+  const providedAngle = Number.isFinite((config as any)?.angle) ? (config as any).angle : undefined;
+  const derivedFromAngle =
+    providedAngle != null ? textPlacementFromAngle(providedAngle) : undefined;
+  const textSide =
+    config?.textSide ??
+    derivedFromAngle?.side ??
+    (kind === AnnotationKind.TEXT || kind === AnnotationKind.RULER
+      ? undefined
+      : INITIAL_ANNOTATION_TEXT_SIDE);
+  const textVerticalPosition =
+    config?.textVerticalPosition ??
+    derivedFromAngle?.vertical ??
+    (kind === AnnotationKind.TEXT || kind === AnnotationKind.RULER
+      ? undefined
+      : INITIAL_ANNOTATION_TEXT_VERTICAL_POSITION);
+  const elevation =
+    kind === AnnotationKind.POINT
+      ? normalizeAnnotationElevation((config as any)?.elevation, config?.anchorPoint ?? [0, 0])
+      : undefined;
+  const verticalScale =
+    kind === AnnotationKind.POINT
+      ? normalizeAnnotationVerticalScale((config as any)?.verticalScale)
+      : undefined;
+  const base = {
+    ...(verticalScale ? {verticalScale} : {}),
+    ...(elevation ? {elevation} : {}),
+    id: config?.id ?? generateHashId(6),
+    kind,
+    ...normalizeAnnotationCaption({...config, kind}),
+    isVisible: config?.isVisible ?? true,
+    ...(propertyTransitions !== undefined ? {propertyTransitions} : {}),
+    autoSize: config?.autoSize ?? true,
+    autoSizeY: config?.autoSizeY ?? true,
+    anchorPoint: config?.anchorPoint ?? ([0, 0] as [number, number]),
+    label: config?.label ?? 'New Annotation',
+    ...(labelBackground ? {labelBackground} : {}),
+    ...(config?.editorState ? {editorState: config.editorState} : {}),
+    lineColor: config?.lineColor ?? INITIAL_ANNOTATION_LINE_COLOR,
+    lineWidth: config?.lineWidth ?? INITIAL_ANNOTATION_LINE_WIDTH,
+    textWidth: config?.textWidth ?? INITIAL_ANNOTATION_TEXT_WIDTH,
+    textHeight: config?.textHeight ?? INITIAL_ANNOTATION_TEXT_HEIGHT,
+    textVerticalAlign: config?.textVerticalAlign ?? ('bottom' as const),
+    ...(textSide ? {textSide} : {}),
+    ...(textVerticalPosition ? {textVerticalPosition} : {}),
+    mapIndex: config?.mapIndex
+  };
+
+  const defaultAngle =
+    textSide && textVerticalPosition
+      ? ANNOTATION_ANGLE_BY_PLACEMENT[`${textSide}-${textVerticalPosition}`]
+      : INITIAL_ANNOTATION_ANGLE;
+
+  switch (kind) {
+    case AnnotationKind.POINT:
+      return {
+        ...base,
+        kind: AnnotationKind.POINT,
+        armLength: (config as any)?.armLength ?? INITIAL_ANNOTATION_ARM_LENGTH,
+        angle: providedAngle ?? defaultAngle
+      };
+    case AnnotationKind.ARROW:
+      return {
+        ...base,
+        kind: AnnotationKind.ARROW,
+        armLength: (config as any)?.armLength ?? INITIAL_ANNOTATION_ARM_LENGTH,
+        angle: providedAngle ?? defaultAngle
+      };
+    case AnnotationKind.CIRCLE:
+      return {
+        ...base,
+        kind: AnnotationKind.CIRCLE,
+        armLength: (config as any)?.armLength ?? INITIAL_ANNOTATION_ARM_LENGTH,
+        angle: providedAngle ?? defaultAngle,
+        radiusInMeters: (config as any)?.radiusInMeters ?? 1000
+      };
+    case AnnotationKind.RULER: {
+      const rulerStyle = normalizeRulerStyle((config as Partial<RulerAnnotation>)?.rulerStyle);
+      const anchorPoint = base.anchorPoint;
+      const shifted = addMetersToLngLat(anchorPoint, [
+        INITIAL_ANNOTATION_RULER_LENGTH_METERS,
+        0,
+        0
+      ]);
+      const altitude = anchorPoint[2];
+      const defaultEndPoint =
+        altitude !== undefined && Number.isFinite(altitude)
+          ? ([shifted[0], shifted[1], altitude] as [number, number, number])
+          : ([shifted[0], shifted[1]] as [number, number]);
+      return {
+        ...base,
+        kind: AnnotationKind.RULER,
+        endPoint: (config as any)?.endPoint ?? defaultEndPoint,
+        showCustomText: (config as any)?.showCustomText ?? true,
+        showDistance: (config as any)?.showDistance ?? true,
+        ...(rulerStyle ? {rulerStyle} : {})
+      };
+    }
+    case AnnotationKind.TEXT:
+    default:
+      return {
+        ...base,
+        kind: AnnotationKind.TEXT
+      };
+  }
+}
+
+/**
+ * Add a new annotation
+ * @memberof visStateUpdaters
+ * @public
+ */
+export const addAnnotationUpdater = (
+  state: VisState,
+  action: VisStateActions.AddAnnotationUpdaterAction
+): VisState => {
+  const newAnnotation = makeNewAnnotation(action.config);
+  return {
+    ...state,
+    annotations: [newAnnotation, ...state.annotations],
+    selectedAnnotationId: newAnnotation.id,
+    isEditingAnnotationText: true
+  };
+};
+
+/**
+ * Remove an annotation
+ * @memberof visStateUpdaters
+ * @public
+ */
+export const removeAnnotationUpdater = (
+  state: VisState,
+  {id}: VisStateActions.RemoveAnnotationUpdaterAction
+): VisState => {
+  return {
+    ...state,
+    annotations: state.annotations.filter(a => a.id !== id),
+    interactionConfig: removeLayerFromZoomOpacity(
+      state.interactionConfig,
+      getZoomOpacityAnnotationTargetId(id)
+    ),
+    selectedAnnotationId: state.selectedAnnotationId === id ? null : state.selectedAnnotationId,
+    isEditingAnnotationText:
+      state.selectedAnnotationId === id ? false : state.isEditingAnnotationText
+  };
+};
+
+/**
+ * Update an annotation
+ * @memberof visStateUpdaters
+ * @public
+ */
+export const updateAnnotationUpdater = (
+  state: VisState,
+  {id, config}: VisStateActions.UpdateAnnotationUpdaterAction
+): VisState => {
+  const idx = state.annotations.findIndex(a => a.id === id);
+  if (idx < 0) {
+    Console.warn(`can not update annotation with invalid id ${id}`);
+    return state;
+  }
+  const prev = state.annotations[idx];
+  let nextAnnotation: Annotation;
+
+  if (config.kind && config.kind !== prev.kind) {
+    nextAnnotation = makeNewAnnotation({...prev, ...config} as AnnotationPropsPartial);
+  } else {
+    nextAnnotation = {...prev, ...config} as Annotation;
+  }
+  if (Object.prototype.hasOwnProperty.call(config, 'propertyTransitions')) {
+    const propertyTransitions = normalizeLayerPropertyTransitions(config.propertyTransitions);
+    if (propertyTransitions === undefined) delete nextAnnotation.propertyTransitions;
+    else nextAnnotation.propertyTransitions = propertyTransitions;
+  }
+
+  const background = normalizeAnnotationLabelBackground(nextAnnotation.labelBackground);
+  if (background) nextAnnotation.labelBackground = background;
+  else delete nextAnnotation.labelBackground;
+  if (nextAnnotation.kind === AnnotationKind.RULER) {
+    const style = normalizeRulerStyle(nextAnnotation.rulerStyle);
+    if (style) nextAnnotation.rulerStyle = style;
+    else delete nextAnnotation.rulerStyle;
+  }
+  const elevation =
+    nextAnnotation.kind === AnnotationKind.POINT
+      ? normalizeAnnotationElevation(nextAnnotation.elevation, nextAnnotation.anchorPoint)
+      : undefined;
+  delete (nextAnnotation as any).elevation;
+  if (elevation && nextAnnotation.kind === AnnotationKind.POINT)
+    nextAnnotation.elevation = elevation;
+  const verticalScale =
+    nextAnnotation.kind === AnnotationKind.POINT
+      ? normalizeAnnotationVerticalScale(nextAnnotation.verticalScale)
+      : undefined;
+  delete (nextAnnotation as any).verticalScale;
+  if (verticalScale && nextAnnotation.kind === AnnotationKind.POINT)
+    nextAnnotation.verticalScale = verticalScale;
+  const caption = normalizeAnnotationCaption(nextAnnotation);
+  delete nextAnnotation.viewport;
+  delete nextAnnotation.readout;
+  Object.assign(nextAnnotation, caption);
+
+  const newAnnotations = [...state.annotations];
+  newAnnotations[idx] = nextAnnotation;
+  return {
+    ...state,
+    annotations: newAnnotations
+  };
+};
+
+/**
+ * Duplicate an annotation
+ * @memberof visStateUpdaters
+ * @public
+ */
+export const duplicateAnnotationUpdater = (
+  state: VisState,
+  {id}: VisStateActions.DuplicateAnnotationUpdaterAction
+): VisState => {
+  const original = state.annotations.find(a => a.id === id);
+  if (!original) {
+    Console.warn(`can not duplicate annotation with invalid id ${id}`);
+    return state;
+  }
+  const newAnnotation = {
+    ...cloneDeep(original),
+    id: generateHashId(6),
+    label: `Copy of ${original.label}`
+  };
+  return {
+    ...state,
+    annotations: [newAnnotation, ...state.annotations],
+    selectedAnnotationId: newAnnotation.id,
+    isEditingAnnotationText: false
+  };
+};
+
+/**
+ * Set selected annotation
+ * @memberof visStateUpdaters
+ * @public
+ */
+export const setSelectedAnnotationUpdater = (
+  state: VisState,
+  {id, isEditingText}: VisStateActions.SetSelectedAnnotationUpdaterAction
+): VisState => {
+  if (
+    id === state.selectedAnnotationId &&
+    (isEditingText ?? false) === state.isEditingAnnotationText
+  ) {
+    return state;
+  }
+  return {
+    ...state,
+    selectedAnnotationId: id,
+    isEditingAnnotationText: isEditingText ?? false
   };
 };
 
@@ -2013,45 +3408,64 @@ export function removeDatasetUpdater<T extends VisState>(
   state: T,
   action: VisStateActions.RemoveDatasetUpdaterAction
 ): T {
-  // extract dataset key
   const {dataId: datasetKey} = action;
   const {datasets} = state;
 
-  // check if dataset is present
+  if (!datasets[datasetKey]) {
+    return state;
+  }
+
+  // Derived tables are snapshots: keep them when a source dataset is deleted.
+  // Only drop in-progress group-by / join drafts that referenced this dataset.
+  const nextState = removeOpsForDatasets(state, [datasetKey]) as T;
+  return removeSingleDatasetUpdater(nextState, datasetKey);
+}
+
+function removeSingleDatasetUpdater<T extends VisState>(state: T, datasetKey: string): T {
+  const {datasets} = state;
   if (!datasets[datasetKey]) {
     return state;
   }
 
   const {
     layers,
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    datasets: {[datasetKey]: dataset, ...newDatasets}
+    datasets: {[datasetKey]: _dataset, ...newDatasets}
   } = state;
 
   const layersToRemove = layers.filter(l => l.config.dataId === datasetKey).map(l => l.id);
 
-  // remove layers and datasets
+  const pendingDatasetReplacements = {...state.pendingDatasetReplacements};
+  delete pendingDatasetReplacements[datasetKey];
   let newState = layersToRemove.reduce((accu, id) => removeLayerUpdater(accu, {id}), {
     ...state,
-    datasets: newDatasets
+    datasets: newDatasets,
+    ...(state.pendingDatasetReplacements ? {pendingDatasetReplacements} : {})
   });
 
-  // update filters
   const filters: Filter[] = [];
   for (const filter of newState.filters) {
     const valueIndex = filter.dataId.indexOf(datasetKey);
     if (valueIndex >= 0 && filter.dataId.length > 1) {
-      // only remove one synced dataset from the filter
       filters.push(_removeFilterDataIdAtValueIndex(filter, valueIndex, datasets));
     } else if (valueIndex < 0) {
-      // leave the filter as is
       filters.push(filter);
     }
   }
 
   newState = {...newState, filters};
 
-  return removeDatasetFromInteractionConfig(newState, {dataId: datasetKey});
+  return removeChartsAndFilters(
+    removeDatasetFromInteractionConfig(newState, {dataId: datasetKey}),
+    chart => {
+      if (chart.dataId === datasetKey) {
+        return true;
+      }
+      if (isLayerChartConfig(chart)) {
+        return layersToRemove.includes(chart.layerId);
+      }
+      return false;
+    }
+  );
 }
 
 function removeDatasetFromInteractionConfig(state, {dataId}) {
@@ -2133,6 +3547,16 @@ export const resetMapConfigUpdater = (state: VisState): VisState => ({
   initialState: state.initialState
 });
 
+export const setCameraBookmarksUpdater = (
+  state: VisState,
+  action: ReturnType<typeof VisStateActions.setCameraBookmarks>
+): VisState => ({...state, cameraBookmarks: normalizeCameraBookmarks(action.payload)});
+
+export const setCameraTourUpdater = (
+  state: VisState,
+  action: ReturnType<typeof VisStateActions.setCameraTour>
+): VisState => ({...state, cameraTour: normalizeCameraTour(action.payload)});
+
 /**
  * Propagate `visState` reducer with a new configuration. Current config will be override.
  * @memberof visStateUpdaters
@@ -2154,7 +3578,9 @@ export const receiveMapConfigUpdater = (
   const {keepExistingConfig} = options;
 
   // reset config if keepExistingConfig is falsy
-  let mergedState = !keepExistingConfig ? resetMapConfigUpdater(state) : state;
+  let mergedState = !keepExistingConfig
+    ? {...resetMapConfigUpdater(state), cameraBookmarks: [], cameraTour: null}
+    : state;
   for (const merger of state.mergers) {
     if (isValidMerger(merger) && hasPropsToMerge(config.visState, merger.prop)) {
       mergedState = merger.merge(
@@ -2227,7 +3653,17 @@ export function interactionConfigChangeUpdater(
   };
 
   if (config.id === 'geocoder' && !config.enabled) {
-    return removeDatasetUpdater(newState, {dataId: 'geocoder_dataset'});
+    return removeDatasetUpdater(newState, {dataId: GEOCODER_DATASET_NAME});
+  }
+
+  if (config.id === 'geocoder') {
+    const geocoderLayer = newState.layers.find(layer => layer.id === GEOCODER_LAYER_ID);
+    if (geocoderLayer) {
+      return layerConfigChangeUpdater(newState, {
+        oldLayer: geocoderLayer,
+        newConfig: {color: config.config.color ?? GEOCODER_ICON_COLOR}
+      });
+    }
   }
 
   return newState;
@@ -2336,11 +3772,561 @@ export const toggleLayerForMapUpdater = (
   };
 };
 
+const HYDRATE_EXTERNALLY_HOSTED_DATASET_TASK = Task.fromPromiseWithProgress(
+  ({arg, onProgress}: {arg: ProtoDataset; onProgress: (progress: RemoteLoadProgress) => void}) =>
+    hydrateExternallyHostedDataset(arg, {onProgress}),
+  'HYDRATE_EXTERNALLY_HOSTED_DATASET_TASK'
+);
+
+const FAIL_CREATE_DATASET_TASK = Task.fromPromise(async (message: string) => {
+  throw new Error(message);
+}, 'FAIL_CREATE_DATASET_TASK');
+
+function getDatasetProgressId(dataset: ProtoDataset, index = 0): string {
+  if (typeof dataset.info?.id === 'string' && dataset.info.id) {
+    return dataset.info.id;
+  }
+  if (typeof dataset.metadata?.source === 'string' && dataset.metadata.source) {
+    return dataset.metadata.source;
+  }
+  return `dataset-${index}`;
+}
+
+function createNewDataEntryTask(dataset: ProtoDataset, datasets: Datasets, progressId: string) {
+  if (!needsExternallyHostedHydrate(dataset)) {
+    return createNewDataEntry(dataset, datasets);
+  }
+  return HYDRATE_EXTERNALLY_HOSTED_DATASET_TASK({
+    arg: dataset,
+    onProgress: progress =>
+      setLoadingProgress(
+        progressId,
+        Math.round((progress?.percent ?? 0) * 100),
+        progress?.phase === 'processing' ? 'processing' : undefined
+      )
+  }).chain(hydrated => {
+    const task = createNewDataEntry(hydrated, datasets);
+    return (
+      task ||
+      FAIL_CREATE_DATASET_TASK('Failed to create a new dataset due to data verification errors')
+    );
+  });
+}
+
+function clearLoadingProgress(state: VisState, ids?: string[]): VisState {
+  const current = state.loadingProgress || {};
+  const processing = state.loadingProcessing || {};
+  if (!Object.keys(current).length && !Object.keys(processing).length) {
+    return state;
+  }
+  if ((state.loadingIndicatorValue || 0) <= 0) {
+    return {...state, loadingProgress: {}, loadingProcessing: {}};
+  }
+  if (!ids?.length) {
+    return state;
+  }
+  const next = {...current};
+  const nextProcessing = {...processing};
+  ids.forEach(id => {
+    delete next[id];
+    delete nextProcessing[id];
+  });
+  return {...state, loadingProgress: next, loadingProcessing: nextProcessing};
+}
+
+function patchDatasetMetadata(dataset: Datasets[string], patch: Record<string, unknown>) {
+  return copyTableAndUpdate(dataset, {
+    metadata: {
+      ...dataset.metadata,
+      ...patch
+    }
+  });
+}
+
+async function refreshExternallyHostedTable({
+  arg: metadata,
+  onProgress
+}: {
+  arg: {
+    source: string;
+    format?: string;
+    size?: number;
+    etag?: string;
+    lastModified?: string;
+    csvHeader?: string[];
+  };
+  onProgress: (progress: {loaded: number; total?: number; percent: number}) => void;
+}) {
+  // Fetch only. Do not mutate the Redux table here: progress events copy it, and
+  // the success updater applies the snapshot to whatever instance is in the store.
+  return loadExternallyHostedDataset({...metadata, onProgress, bypassCache: true});
+}
+
+const REFRESH_EXTERNALLY_HOSTED_DATASET_TASK = Task.fromPromiseWithProgress(
+  refreshExternallyHostedTable,
+  'REFRESH_EXTERNALLY_HOSTED_DATASET_TASK'
+);
+
+function isDatasetBeingReplaced(state: VisState, dataId: string): boolean {
+  return Object.entries(state.pendingDatasetReplacements || {}).some(
+    ([originalId, {targetId}]) => originalId === dataId || targetId === dataId
+  );
+}
+
+/**
+ * Re-fetch an externally hosted dataset and replace its table contents in place.
+ * Layers and filters are kept when field names match.
+ * @memberof visStateUpdaters
+ * @public
+ */
+export function refreshDatasetUpdater(
+  state: VisState,
+  {dataId}: VisStateActions.RefreshDatasetUpdaterAction
+): VisState {
+  const dataset = state.datasets[dataId];
+  if (
+    !dataset ||
+    dataset.type !== DatasetType.EXTERNALLY_HOSTED ||
+    typeof dataset.metadata?.source !== 'string'
+  ) {
+    return state;
+  }
+  if (dataset.metadata?.refreshStatus === 'loading' || isDatasetBeingReplaced(state, dataId)) {
+    return state;
+  }
+
+  const nextDataset = patchDatasetMetadata(dataset, {
+    refreshStatus: 'loading',
+    refreshError: undefined,
+    refreshProgress: undefined
+  });
+
+  return withTask(
+    {
+      ...state,
+      datasets: {
+        ...state.datasets,
+        [dataId]: nextDataset
+      }
+    },
+    REFRESH_EXTERNALLY_HOSTED_DATASET_TASK({
+      arg: {
+        source: nextDataset.metadata.source as string,
+        format: getRemoteSourceFormat(nextDataset.metadata),
+        csvHeader: nextDataset.fields.map(field => field.name),
+        size: typeof nextDataset.metadata.size === 'number' ? nextDataset.metadata.size : undefined,
+        etag: typeof nextDataset.metadata.etag === 'string' ? nextDataset.metadata.etag : undefined,
+        lastModified:
+          typeof nextDataset.metadata.lastModified === 'string'
+            ? nextDataset.metadata.lastModified
+            : undefined
+      },
+      onProgress: progress =>
+        refreshDatasetProgress(dataId, Math.round((progress?.percent ?? 0) * 100))
+    }).bimap(
+      result => refreshDatasetSuccess(dataId, result),
+      (error: Error) => refreshDatasetError(dataId, error)
+    )
+  );
+}
+
+/**
+ * Record download progress for an in-flight remote dataset refresh.
+ * @memberof visStateUpdaters
+ * @public
+ */
+export function refreshDatasetProgressUpdater(
+  state: VisState,
+  {dataId, percent}: VisStateActions.RefreshDatasetProgressUpdaterAction
+): VisState {
+  const dataset = state.datasets[dataId];
+  if (!dataset || dataset.metadata?.refreshStatus !== 'loading') {
+    return state;
+  }
+  const nextPercent = Number.isFinite(percent)
+    ? Math.max(0, Math.min(100, Math.round(percent)))
+    : 0;
+  if (dataset.metadata?.refreshProgress === nextPercent) {
+    return state;
+  }
+  return {
+    ...state,
+    datasets: {
+      ...state.datasets,
+      [dataId]: patchDatasetMetadata(dataset, {refreshProgress: nextPercent})
+    }
+  };
+}
+
+function fieldNamesEqual(current: {name: string}[], incoming?: {name: string}[] | null): boolean {
+  if (!incoming?.length) {
+    return true;
+  }
+  if (current.length !== incoming.length) {
+    return false;
+  }
+  return current.every((field, i) => field.name === incoming[i].name);
+}
+
+/**
+ * When a remote snapshot changes column names, old layer fieldIdx / filter names
+ * can point at the wrong column. Re-bind by name and drop configs that no longer fit.
+ */
+function rebindLayersAndFiltersAfterSchemaChange(
+  state: VisState,
+  dataId: string,
+  datasets: VisState['datasets']
+): VisState {
+  const dataset = datasets[dataId];
+  const nextLayers: Layer[] = [];
+  const droppedLayers: Layer[] = [];
+
+  state.layers.forEach(layer => {
+    if (layer.config.dataId !== dataId) {
+      nextLayers.push(layer);
+      return;
+    }
+    const rebound = validateExistingLayerWithData(dataset, state.layerClasses, layer, state.schema);
+    if (rebound?.isValidToSave()) {
+      nextLayers.push(rebound);
+    } else {
+      droppedLayers.push(layer);
+    }
+  });
+
+  let nextLayerOrder = state.layerOrder;
+  let nextSplitMaps = state.splitMaps;
+  droppedLayers.forEach(layer => {
+    nextLayerOrder = removeElementFromLayerOrder(nextLayerOrder, layer.id);
+    nextSplitMaps = removeLayerFromSplitMaps(nextSplitMaps, layer);
+  });
+
+  const nextLayerData = nextLayers.map(layer => {
+    const oldIdx = state.layers.findIndex(oldLayer => oldLayer.id === layer.id);
+    return oldIdx >= 0 ? state.layerData[oldIdx] : {};
+  });
+
+  const filtersForDataset = state.filters.filter(filter => toArray(filter.dataId).includes(dataId));
+  const otherFilters = state.filters.filter(filter => !toArray(filter.dataId).includes(dataId));
+
+  const {validated, updatedDatasets} = validateFiltersUpdateDatasets(
+    {...state, datasets, layers: nextLayers},
+    filtersForDataset
+  );
+
+  const nextFilters = [...otherFilters, ...validated];
+  const filteredDatasets = applyFiltersToDatasets(
+    [dataId],
+    updatedDatasets,
+    nextFilters,
+    nextLayers
+  );
+
+  let nextState: VisState = {
+    ...state,
+    datasets: filteredDatasets,
+    layers: nextLayers,
+    layerData: nextLayerData,
+    layerOrder: nextLayerOrder,
+    splitMaps: nextSplitMaps,
+    filters: nextFilters
+  };
+  nextState = updateAllLayerDomainData(nextState, [dataId], undefined);
+  return updateAnimationDomain(nextState);
+}
+
+/**
+ * Apply a finished remote refresh: keep layers, re-run filters and layer data.
+ * @memberof visStateUpdaters
+ * @public
+ */
+export function refreshDatasetSuccessUpdater(
+  state: VisState,
+  {dataId, result}: VisStateActions.RefreshDatasetSuccessUpdaterAction
+): VisState {
+  const dataset = state.datasets[dataId];
+  if (!dataset) {
+    return state;
+  }
+
+  // A poll started before replacement must settle without invalidating it.
+  // Keep the old validators because this response's rows are not committed.
+  if (isDatasetBeingReplaced(state, dataId)) {
+    return {
+      ...state,
+      datasets: {
+        ...state.datasets,
+        [dataId]: patchDatasetMetadata(dataset, {refreshStatus: 'idle', refreshProgress: undefined})
+      }
+    };
+  }
+
+  const metadataPatch = {
+    refreshStatus: 'idle',
+    refreshError: undefined,
+    refreshProgress: undefined,
+    lastFetchedAt: Date.now(),
+    // Always write validators. A 200 that omits them must not keep the previous
+    // ETag or a later 304 can skip a body we no longer have.
+    etag: result.etag,
+    lastModified: result.lastModified,
+    ...(typeof result.size === 'number' ? {size: result.size} : {})
+  };
+
+  const schemaUnchanged = fieldNamesEqual(dataset.fields, result.data?.fields);
+
+  // Apply the snapshot to the table currently in the store. Progress may have
+  // copied it off the object that started the fetch; the task never mutates it.
+  if (!result.notModified && result.data) {
+    // KeplerTable.update is async so DuckDB can await Arrow conversion. The
+    // CSV/GeoJSON path (and KeplerTable.importData) run synchronously before
+    // the first await, so the store table is updated before we copy it below.
+    void dataset.update(result.data);
+  }
+
+  const refreshed = patchDatasetMetadata(dataset, metadataPatch);
+  const datasets = {
+    ...state.datasets,
+    [dataId]: refreshed
+  };
+
+  if (result.notModified || !result.data) {
+    return {
+      ...state,
+      datasets
+    };
+  }
+
+  if (!schemaUnchanged) {
+    return rebindLayersAndFiltersAfterSchemaChange(state, dataId, datasets);
+  }
+
+  // Rebuild domains from all datasets in a synced filter, keeping its selection
+  // and settings. Revalidating a saved filter would reset its GPU mode.
+  const filters = state.filters.map(filter => {
+    if (!filter.dataId.includes(dataId) || filter.type === FILTER_TYPES.polygon) {
+      return filter;
+    }
+    const domainSteps = mergeFilterDomain(filter, datasets);
+    return domainSteps ? {...filter, domain: domainSteps.domain, step: domainSteps.step} : filter;
+  });
+  const nextState = reapplyFiltersAndLayerData({...state, datasets, filters}, dataId);
+  return {
+    ...nextState,
+    filters: nextState.filters.map(filter =>
+      filter.dataId.includes(dataId)
+        ? updateFilterPlot(
+            nextState.datasets,
+            filter.dataId.reduce(removeFilterPlot, filter),
+            undefined,
+            nextState.layers
+          )
+        : filter
+    )
+  };
+}
+
+function reapplyFiltersAndLayerData(state: VisState, dataId: string): VisState {
+  // Polygon filters read cached geometry. Refresh it before filtering so a
+  // moved feature is tested at its new position, including same-length updates.
+  const needsGeometry = state.layers.some(
+    layer =>
+      layer.config.dataId === dataId &&
+      polygonFilterDependsOnLayerMeta(layer) &&
+      state.filters.some(
+        filter =>
+          filter.type === FILTER_TYPES.polygon &&
+          filter.enabled !== false &&
+          filter.layerId?.includes(layer.id)
+      )
+  );
+  if (needsGeometry) {
+    state = updateAllLayerDomainData(state, [dataId], undefined);
+  }
+  const filteredDatasets = applyFiltersToDatasets(
+    [dataId],
+    state.datasets,
+    state.filters,
+    state.layers
+  );
+  let nextState: VisState = {
+    ...state,
+    datasets: filteredDatasets
+  };
+  nextState = updateAllLayerDomainData(nextState, [dataId], undefined);
+  return updateAnimationDomain(nextState);
+}
+
+function isDatasetRowList(
+  rows: VisStateActions.DatasetRow | VisStateActions.DatasetRow[]
+): rows is VisStateActions.DatasetRow[] {
+  if (!Array.isArray(rows) || !rows.length) {
+    return Array.isArray(rows);
+  }
+  // A single column-ordered row is an array of primitives; a list of rows is
+  // an array of arrays or an array of field-name records.
+  return Array.isArray(rows[0]) || isPlainObject(rows[0]);
+}
+
+function toArrayRow(row: VisStateActions.DatasetRow, fields: Field[]): any[] | null {
+  if (Array.isArray(row)) {
+    return row.length === fields.length ? row : null;
+  }
+  if (isPlainObject(row)) {
+    const record = row as Record<string, unknown>;
+    return fields.map(field =>
+      Object.prototype.hasOwnProperty.call(record, field.name) ? record[field.name] : null
+    );
+  }
+  return null;
+}
+
+function normalizeDatasetRows(
+  rows: VisStateActions.DatasetRow | VisStateActions.DatasetRow[],
+  fields: Field[]
+): any[][] | null {
+  if (!fields.length) {
+    return null;
+  }
+  const list = isDatasetRowList(rows) ? rows : [rows];
+  if (!list.length) {
+    return null;
+  }
+  const normalized: any[][] = [];
+  for (let i = 0; i < list.length; i++) {
+    const arrayRow = toArrayRow(list[i], fields);
+    if (!arrayRow) {
+      return null;
+    }
+    normalized.push(arrayRow);
+  }
+  return normalized;
+}
+
+/**
+ * Append or upsert rows on an existing in-memory row or Arrow dataset. Keeps layers and re-runs filters.
+ * DuckDB tables warn and are left unchanged (INSERT not implemented). Nested, binary, and geoarrow Arrow columns are rejected.
+ * @memberof visStateUpdaters
+ * @public
+ */
+export function addToDatasetUpdater(
+  state: VisState,
+  {dataId, rows, options}: VisStateActions.AddToDatasetUpdaterAction
+): VisState {
+  const dataset = state.datasets[dataId];
+  if (!dataset) {
+    return state;
+  }
+
+  const normalized = normalizeDatasetRows(rows, dataset.fields);
+  if (!normalized) {
+    return state;
+  }
+
+  const applied = options?.upsertBy
+    ? dataset.upsertRows(normalized, options.upsertBy)
+    : dataset.appendRows(normalized);
+  if (!applied) {
+    return state;
+  }
+
+  const datasets = {
+    ...state.datasets,
+    [dataId]: copyTableAndUpdate(dataset, {})
+  };
+  return reapplyFiltersAndLayerData({...state, datasets}, dataId);
+}
+
+/**
+ * Delete rows by index or by field values from an existing in-memory row or Arrow dataset.
+ * Keeps layers. DuckDB tables warn and are left unchanged.
+ * @memberof visStateUpdaters
+ * @public
+ */
+export function removeFromDatasetUpdater(
+  state: VisState,
+  {dataId, rowIndexes, byField}: VisStateActions.RemoveFromDatasetUpdaterAction
+): VisState {
+  const dataset = state.datasets[dataId];
+  if (!dataset) {
+    return state;
+  }
+
+  const indexes = byField
+    ? dataset.findRowIndexesByFieldValues(byField.field, toArray(byField.values))
+    : toArray(rowIndexes ?? []);
+  if (!indexes.length) {
+    return state;
+  }
+  if (!dataset.removeRows(indexes)) {
+    return state;
+  }
+
+  const datasets = {
+    ...state.datasets,
+    [dataId]: copyTableAndUpdate(dataset, {})
+  };
+  return reapplyFiltersAndLayerData({...state, datasets}, dataId);
+}
+
+/**
+ * Record a failed remote dataset refresh without dropping existing rows.
+ * @memberof visStateUpdaters
+ * @public
+ */
+export function refreshDatasetErrorUpdater(
+  state: VisState,
+  {dataId, error}: VisStateActions.RefreshDatasetErrorUpdaterAction
+): VisState {
+  const dataset = state.datasets[dataId];
+  if (!dataset) {
+    return state;
+  }
+
+  const nextState = {
+    ...state,
+    datasets: {
+      ...state.datasets,
+      [dataId]: patchDatasetMetadata(dataset, {
+        refreshStatus: 'error',
+        refreshError: error?.message || String(error),
+        refreshProgress: undefined
+      })
+    }
+  };
+
+  return nextState;
+}
+
 /**
  * Add new dataset to `visState`, with option to load a map config along with the datasets
  * @memberof visStateUpdaters
  * @public
  */
+type ProgressiveLoadContinuation = ReturnType<typeof loadFilesSuccess> & {
+  progressiveSteps: FileCacheItem[][];
+};
+
+type ProgressiveUpdateVisDataUpdaterAction = VisStateActions.UpdateVisDataUpdaterAction & {
+  onFinish?: ProgressiveLoadContinuation;
+  replacement?: {datasetToReplaceId: string; deleteOriginalDataset: boolean};
+};
+
+type PendingDatasetReplacement = {
+  datasetToReplaceId: string;
+  deleteOriginalDataset: boolean;
+  requestId: string;
+  originalData: Datasets[string]['dataContainer'];
+  originalRevision: number;
+  targetData: Datasets[string]['dataContainer'] | undefined;
+  targetRevision: number | undefined;
+};
+
+type ProgressiveCreateNewDatasetSuccessPayload = CreateNewDatasetSuccessPayload & {
+  onFinish?: ProgressiveLoadContinuation;
+  replacement?: PendingDatasetReplacement;
+};
+
 // eslint-disable-next-line complexity
 export const updateVisDataUpdater = (
   state: VisState,
@@ -2362,13 +4348,39 @@ export const updateVisDataUpdater = (
     return updatedState;
   }
 
-  const createDatasetTasks: Task[] = [];
-  const notificationTasks: Task[] = [];
+  const replacementOptions = (action as ProgressiveUpdateVisDataUpdaterAction).replacement;
+  const replacement = replacementOptions
+    ? {
+        ...replacementOptions,
+        requestId: generateHashId(),
+        originalData: state.datasets[replacementOptions.datasetToReplaceId]?.dataContainer,
+        originalRevision: state.datasets[replacementOptions.datasetToReplaceId]?.dataRevision,
+        targetData: state.datasets[datasets[0]?.info?.id || '']?.dataContainer,
+        targetRevision: state.datasets[datasets[0]?.info?.id || '']?.dataRevision
+      }
+    : undefined;
+
+  const readyTasks: TaskDescriptor[] = [];
+  const remoteTasks: TaskDescriptor[] = [];
+  const notificationTasks: TaskDescriptor[] = [];
+  const hydrateProgress: Record<string, number> = {};
 
   datasets.forEach(({info = {}, ...rest}, datasetIndex) => {
-    const task = createNewDataEntry({info, ...rest}, state.datasets);
+    const proto = {info, ...rest};
+    const remote = needsExternallyHostedHydrate(proto);
+    const progressId = replacement
+      ? `replacement-${replacement.requestId}`
+      : getDatasetProgressId(proto, datasetIndex);
+    if (remote) {
+      hydrateProgress[progressId] = 0;
+    }
+    // A replacement must build a fresh table, even when the ID is unchanged.
+    // Updating the existing table inside an async task would mutate live state.
+    const sourceDatasets = replacement ? {...state.datasets} : state.datasets;
+    if (replacement && info.id) delete sourceDatasets[info.id];
+    const task = createNewDataEntryTask(proto, sourceDatasets, progressId);
     if (task) {
-      createDatasetTasks.push(task);
+      (remote ? remoteTasks : readyTasks).push(task);
     } else {
       notificationTasks.push(
         ACTION_TASK_ADD_NOTIFICATION().map(() =>
@@ -2383,18 +4395,59 @@ export const updateVisDataUpdater = (
     }
   });
 
-  const datasetsAllSettledTask = createDatasetTasks.length
-    ? Task.allSettled(createDatasetTasks).map(results =>
-        createNewDatasetSuccess({results, addToMapOptions: options})
-      )
-    : null;
+  // Parsed datasets are committed on their own. A remote download in the same
+  // add must not hold them until the URL finishes.
+  const progressIds = Object.keys(hydrateProgress);
+  const batches: Array<{tasks: TaskDescriptor[]; progressIds: string[]}> = [];
+  if (readyTasks.length) {
+    batches.push({tasks: readyTasks, progressIds: []});
+  }
+  if (remoteTasks.length) {
+    batches.push({tasks: remoteTasks, progressIds});
+  }
 
-  if (datasetsAllSettledTask) {
-    updatedState = setLoadingIndicatorUpdater(updatedState, payload_({change: 1, type: ''}));
+  if (batches.length) {
+    updatedState = setLoadingIndicatorUpdater(
+      updatedState,
+      payload_({change: batches.length, type: ''})
+    );
+    if (replacement) {
+      updatedState = {
+        ...updatedState,
+        pendingDatasetReplacements: {
+          ...updatedState.pendingDatasetReplacements,
+          [replacement.datasetToReplaceId]: {
+            requestId: replacement.requestId,
+            targetId: datasets[0].info.id
+          }
+        }
+      };
+    }
+    if (progressIds.length) {
+      updatedState = {
+        ...updatedState,
+        loadingProgress: {
+          ...updatedState.loadingProgress,
+          ...hydrateProgress
+        }
+      };
+    }
   }
 
   return withTask(updatedState, [
-    ...(datasetsAllSettledTask ? [datasetsAllSettledTask] : []),
+    ...batches.map((batch, batchIndex) =>
+      Task.allSettled(batch.tasks).map(results => {
+        const onFinish = (action as ProgressiveUpdateVisDataUpdaterAction).onFinish;
+        const payload: ProgressiveCreateNewDatasetSuccessPayload = {
+          results,
+          addToMapOptions: options,
+          progressIds: batch.progressIds,
+          ...(replacement ? {replacement} : {}),
+          ...(onFinish && batchIndex === batches.length - 1 ? {onFinish} : {})
+        };
+        return createNewDatasetSuccess(payload);
+      })
+    ),
     ...notificationTasks
   ]);
 };
@@ -2403,12 +4456,73 @@ export const createNewDatasetSuccessUpdater = (
   state: VisState,
   action: PayloadAction<CreateNewDatasetSuccessPayload>
 ): VisState => {
-  const {results, addToMapOptions} = action.payload;
-  const notificationTasks: Task[] = [];
+  const {results, addToMapOptions, progressIds, onFinish, replacement} =
+    action.payload as ProgressiveCreateNewDatasetSuccessPayload;
+  const notificationTasks: TaskDescriptor[] = [];
+
+  if (replacement) {
+    const {datasetToReplaceId, requestId, originalData, targetData} = replacement;
+    const currentRequest = state.pendingDatasetReplacements?.[datasetToReplaceId]?.requestId;
+    const result = results[0];
+    const targetId = result?.status === 'fulfilled' ? result.value.id : undefined;
+    const isCurrent =
+      currentRequest === requestId &&
+      state.datasets[datasetToReplaceId]?.dataContainer === originalData &&
+      state.datasets[datasetToReplaceId]?.dataRevision === replacement.originalRevision &&
+      (!targetId ||
+        (state.datasets[targetId]?.dataContainer === targetData &&
+          state.datasets[targetId]?.dataRevision === replacement.targetRevision));
+    if (currentRequest === requestId) {
+      const pendingDatasetReplacements = {...state.pendingDatasetReplacements};
+      delete pendingDatasetReplacements[datasetToReplaceId];
+      state = {...state, pendingDatasetReplacements};
+    }
+    if (!isCurrent) {
+      // No rollback: a newer request, edit or removal owns the current state.
+      return clearLoadingProgress(
+        setLoadingIndicatorUpdater(state, payload_({change: -1})),
+        progressIds
+      );
+    }
+  }
 
   const newDataEntries = results.reduce((accu, result, idx) => {
     if (result.status === 'fulfilled') {
-      const dataset = result.value;
+      let dataset = result.value;
+      if (replacement) {
+        const target = state.datasets[dataset.id];
+        if (target && target.id !== replacement.datasetToReplaceId) {
+          // Replacing into another loaded table used to update its rows while
+          // retaining its settings. Read them at commit to preserve newer edits.
+          dataset = copyTableAndUpdate(dataset, {
+            ...pick(target, [
+              'label',
+              'type',
+              'color',
+              'metadata',
+              'supportedFilterTypes',
+              'disableDataOperation',
+              'pinnedColumns',
+              'hiddenColumns',
+              'getFileProcessor'
+            ]),
+            fields: fieldNamesEqual(target.fields, dataset.fields)
+              ? target.fields.map(({filterProps: _filterProps, ...field}, index) => ({
+                  ...field,
+                  valueAccessor: getFieldValueAccessor(field, index, dataset.dataContainer)
+                }))
+              : dataset.fields,
+            dataRevision: target.dataRevision + 1
+          });
+          const [column, mode] = Object.entries(target.sortColumn || {})[0] || [];
+          if (column && mode && dataset.fields.some(field => field.name === column)) {
+            sortDatasetByColumn(dataset, column, mode);
+          }
+        }
+        state = prepareStateForDatasetReplace(state, replacement.datasetToReplaceId, dataset.id, {
+          deleteOriginalDataset: replacement.deleteOriginalDataset
+        });
+      }
       return {...accu, [dataset.id]: dataset};
     } else {
       // show error notification on UI
@@ -2449,8 +4563,16 @@ export const createNewDatasetSuccessUpdater = (
   });
 
   return withTask(
-    setLoadingIndicatorUpdater(updatedState, payload_({change: -1})),
-    notificationTasks
+    clearLoadingProgress(
+      setLoadingIndicatorUpdater(updatedState, payload_({change: -1})),
+      progressIds
+    ),
+    [
+      ...notificationTasks,
+      // Match the original Arrow batching cadence: cross an event-loop turn so
+      // React/deck.gl can paint this snapshot before the next table update.
+      ...(onFinish ? [DELAY_TASK(10).map(() => onFinish)] : [])
+    ]
   );
 };
 
@@ -2483,6 +4605,29 @@ export function applyMergersUpdater(
   return mergeStateResult.allMerged
     ? postMergeUpdater(mergeStateResult.mergedState, postMergerPayload)
     : mergeStateResult.mergedState;
+}
+
+/** Reads `options.layerVisConfig` from add-data-to-map (see `AddDataToMapOptions`). */
+function layerVisConfigFromAddDataOptions(
+  options: PostMergerPayload['options'] | undefined
+): Partial<LayerVisConfig> | undefined {
+  if (!options || !('layerVisConfig' in options)) {
+    return undefined;
+  }
+  const patch = (options as {layerVisConfig?: unknown}).layerVisConfig;
+  if (patch == null || typeof patch !== 'object' || Array.isArray(patch)) {
+    return undefined;
+  }
+  return patch as Partial<LayerVisConfig>;
+}
+
+/**
+ * Polygon filters for these layers use centroids / dataToFeature from
+ * calculateLayerData. Other types (lat/lng points, H3, arcs) can filter
+ * from columns on the first pass and must not be recalculated here.
+ */
+function polygonFilterDependsOnLayerMeta(layer: Layer): boolean {
+  return layer.type === LAYER_TYPES.geojson || layer.config?.columnMode === 'geojson';
 }
 
 /**
@@ -2522,11 +4667,21 @@ function postMergeUpdater(mergedState: VisState, postMergerPayload: PostMergerPa
     newLayers = mergedState.layers.filter(
       l => l.config.dataId && newDataIds.includes(l.config.dataId)
     );
+    // a layer already in a panel was merged from split maps, which decide the panels showing it
+    const layersNotInSplitMaps = newLayers.filter(
+      l => !mergedState.splitMaps.some(sm => l.id in sm.layers)
+    );
     mergedState = {
       ...mergedState,
-      splitMaps: addNewLayersToSplitMap(mergedState.splitMaps, newLayers)
+      splitMaps: addNewLayersToSplitMap(mergedState.splitMaps, layersNotInSplitMaps)
     };
   }
+
+  mergedState = mergeLayerVisConfigForNewDatasets(
+    mergedState,
+    layerVisConfigFromAddDataOptions(options),
+    newDataIds
+  );
 
   // if no tooltips merged add default tooltips
   newDataIds.forEach(dataId => {
@@ -2547,6 +4702,37 @@ function postMergeUpdater(mergedState: VisState, postMergerPayload: PostMergerPa
 
   let updatedState = updateAllLayerDomainData(mergedState, updatedDatasets, undefined);
 
+  // Polygon per-layer indexes need centroids / dataToFeature, which are only
+  // populated by the layer-data pass above. Skip datasets whose targeted layers
+  // already filtered from columns (e.g. lat/lng points).
+  const polygonFilters = updatedState.filters.filter(
+    f => f.type === FILTER_TYPES.polygon && f.enabled !== false
+  );
+  const polygonMetaDataIds = uniq(
+    updatedState.layers
+      .filter(
+        layer =>
+          polygonFilterDependsOnLayerMeta(layer) &&
+          polygonFilters.some(f => f.layerId?.includes(layer.id))
+      )
+      .map(layer => layer.config.dataId)
+      .filter((id): id is string => Boolean(id) && updatedDatasets.includes(id))
+  );
+  if (polygonMetaDataIds.length) {
+    updatedState = updateAllLayerDomainData(
+      {
+        ...updatedState,
+        datasets: applyFiltersToDatasets(
+          polygonMetaDataIds,
+          updatedState.datasets,
+          updatedState.filters,
+          updatedState.layers
+        )
+      },
+      polygonMetaDataIds
+    );
+  }
+
   // register layer animation domain,
   // need to be called after layer data is calculated
   updatedState = updateAnimationDomain(updatedState);
@@ -2564,8 +4750,9 @@ function postMergeUpdater(mergedState: VisState, postMergerPayload: PostMergerPa
   if (newLayers.length && (options || {}).centerMap) {
     const bounds = findMapBounds(newLayers);
     if (bounds) {
+      const padding = options?.padding;
       const fitBoundsTask = ACTION_TASK_FIT_BOUNDS().map(() => {
-        return fitMapBounds(bounds);
+        return fitMapBounds(bounds, padding);
       });
       updatedState = withTask(updatedState, fitBoundsTask);
     }
@@ -2634,16 +4821,481 @@ export function updateDatasetPropsUpdater(
     //  validate props: just color for now
     //  we only allow label, color and meta to be updated
     // const newTable = copyTableAndUpdate(existing, validatedProps);
-    return {
+    const nextState = {
       ...state,
       datasets: {
         ...datasets,
         [dataId]: copyTableAndUpdate(existing, validatedProps)
       }
     };
+    // A tileset access token is read while formatting layer data. Refresh
+    // only when that field changes so other metadata edits (e.g. refresh
+    // interval) do not rebuild every layer on the dataset.
+    if (props.metadata && 'tile3dAccessToken' in props.metadata) {
+      return updateAllLayerDomainData(nextState, dataId);
+    }
+    return nextState;
   }
 
   return state;
+}
+
+/**
+ * Re-validate a live layer against a table whose schema just changed.
+ *
+ * The layer's columns / visual-channel fields / text-label fields are first
+ * remapped to their new names (via `renames`) so the layer follows a rename
+ * instead of treating the old column as removed, then re-validated with
+ * `validateExistingLayerWithData` — the same serialize + validate path used
+ * when a saved config is loaded against new data. Returns `null` when a
+ * required column is gone (the layer can no longer be built).
+ */
+function reconcileLayerWithNewSchema(
+  layer: Layer,
+  renames: Record<string, string>,
+  newTable: KeplerTable,
+  state: VisState
+): Layer | null {
+  const configPatch: Record<string, any> = {};
+
+  // follow renamed columns
+  const columnsPatch: Record<string, {value: string | null; fieldIdx: number}> = {};
+  let columnsChanged = false;
+  Object.entries(layer.config.columns || {}).forEach(([ckey, col]) => {
+    if (col?.value && renames[col.value]) {
+      columnsPatch[ckey] = {...col, value: renames[col.value]};
+      columnsChanged = true;
+    }
+  });
+  if (columnsChanged) {
+    configPatch.columns = {...layer.config.columns, ...columnsPatch};
+  }
+
+  if (layer.config.tooltipFields) {
+    configPatch.tooltipFields = layer.config.tooltipFields.map(name =>
+      Object.prototype.hasOwnProperty.call(renames, name) ? renames[name] : name
+    );
+  }
+
+  if (layer.type === LAYER_TYPES.point) {
+    for (const key of ['pulseTimeField', 'fillOpacityField']) {
+      const field = layer.config.visConfig[key];
+      if (field && Object.prototype.hasOwnProperty.call(renames, field)) {
+        configPatch.visConfig ??= {...layer.config.visConfig};
+        configPatch.visConfig[key] = renames[field];
+      }
+    }
+  }
+
+  // follow renamed visual-channel fields (colorField, sizeField, ...)
+  Object.values(layer.visualChannels).forEach(({field}) => {
+    const fieldConfig = layer.config[field];
+    if (fieldConfig?.name && renames[fieldConfig.name]) {
+      configPatch[field] = {...fieldConfig, name: renames[fieldConfig.name]};
+    }
+  });
+
+  // follow renamed or re-typed text-label fields
+  if (layer.config.textLabel?.length) {
+    configPatch.textLabel = layer.config.textLabel.map(tl => {
+      const name = tl.field?.name;
+      const field =
+        name && newTable.fields.find(candidate => candidate.name === (renames[name] ?? name));
+      return field && (field.name !== name || field.type !== tl.field?.type) ? {...tl, field} : tl;
+    });
+  }
+
+  // shallow-copy the layer so we never mutate redux state; the copy keeps the
+  // prototype methods (`visualChannels` getter, `isValidToSave`) so it
+  // serializes exactly like a live layer.
+  const layerCopy = Object.assign(Object.create(Object.getPrototypeOf(layer)), layer);
+  if (Object.keys(configPatch).length) {
+    layerCopy.config = {...layer.config, ...configPatch};
+  }
+
+  const validated = validateExistingLayerWithData(
+    newTable,
+    state.layerClasses,
+    layerCopy,
+    state.schema
+  );
+
+  return validated && validated.hasAllColumns() ? validated : null;
+}
+
+const FILTER_PLOT_Y_AXIS_TYPES = new Set<string>([ALL_FIELD_TYPES.integer, ALL_FIELD_TYPES.real]);
+
+function clearTimelineFilterState(filter: Filter): Filter {
+  const {
+    syncedWithLayerTimeline: _syncedWithLayerTimeline,
+    syncTimelineMode: _syncTimelineMode,
+    timeBins: _timeBins,
+    lineChart: _lineChart,
+    timezone: _timezone,
+    invertTrendColor: _invertTrendColor,
+    showTimeDisplay: _showTimeDisplay,
+    ...rest
+  } = filter as TimeRangeFilter;
+
+  return {
+    ...rest,
+    fixedDomain: false,
+    isAnimating: false,
+    animationWindow: ANIMATION_WINDOW.free,
+    yAxis: null,
+    plotType: {type: PLOT_TYPES.histogram}
+  } as Filter;
+}
+
+function reconcileTimelinePlotAfterPrimaryRemoval(
+  filter: Filter,
+  datasets: VisState['datasets']
+): Filter {
+  if (filter.type !== FILTER_TYPES.timeRange) {
+    return filter;
+  }
+
+  const primaryDataset = datasets[filter.dataId[0]];
+  const yAxis = filter.yAxis?.name
+    ? primaryDataset?.fields.find(
+        field => field.name === filter.yAxis?.name && FILTER_PLOT_Y_AXIS_TYPES.has(field.type)
+      ) ?? null
+    : null;
+  const groupByFieldName = filter.plotType?.groupBy?.fieldName;
+  const hasGroupByField = groupByFieldName
+    ? primaryDataset?.fields.some(field => field.name === groupByFieldName)
+    : true;
+  const plotType = {
+    ...filter.plotType,
+    ...(filter.yAxis && !yAxis ? {type: PLOT_TYPES.histogram} : {}),
+    ...(!hasGroupByField ? {groupBy: null} : {})
+  };
+
+  return {...filter, yAxis, plotType, lineChart: undefined};
+}
+
+/**
+ * Update an existing dataset's schema (columns/fields) in place and reconcile
+ * everything that referenced the old columns: filters, layers, tooltip fields,
+ * pinned columns and sort state. The dataset keeps its id/label/color/metadata.
+ *
+ * `action.data` is the same shape `KeplerTable.importData` accepts (`{cols,
+ * fields, arrowTable}` when replacing columns). `action.renames` is an optional
+ * old → new column-name map so layers/filters/tooltips follow a rename instead
+ * of treating the old column as removed.
+ *
+ * Reconciliation is name-based — the same way kepler.gl loads a saved config
+ * against changed data. A layer whose required column is gone is removed; a
+ * filter on a gone column is dropped (or the dataset is spliced out of a synced
+ * filter); tooltip fields are remapped / dropped.
+ *
+ * @memberof visStateUpdaters
+ * @public
+ */
+export function updateDatasetUpdater(
+  state: VisState,
+  action: VisStateActions.UpdateDatasetUpdaterAction
+): VisState {
+  const {dataId, data, renames = {}} = action;
+  const existing = state.datasets[dataId];
+  if (!existing) {
+    return state;
+  }
+
+  // 1. rebuild the table schema in place (same id/label/color/metadata)
+  const newTable = copyTableAndUpdate(existing, {});
+  const [sortedColumn, sortMode] = Object.entries(existing.sortColumn || {})[0] || [];
+  newTable.updateSchema(data);
+  newTable.dataRevision = existing.dataRevision + 1;
+
+  // The data container is rebuilt unsorted and unfiltered; reset the table's
+  // view state that indexes into the old container.
+  newTable.filteredIdxCPU = newTable.allIndexes;
+  newTable.filterRecordCPU = undefined;
+  newTable.sortColumn = undefined;
+  newTable.sortOrder = null;
+  const newFieldsByName = new Map(newTable.fields.map(field => [field.name, field]));
+  newTable.pinnedColumns = (existing.pinnedColumns || [])
+    .map(name => renames[name] ?? name)
+    .filter(name => newFieldsByName.has(name));
+  newTable.hiddenColumns = (existing.hiddenColumns || [])
+    .map(name => renames[name] ?? name)
+    .filter(name => newFieldsByName.has(name));
+  const nextSortedColumn = sortedColumn ? renames[sortedColumn] ?? sortedColumn : null;
+  if (nextSortedColumn && sortMode && newFieldsByName.has(nextSortedColumn)) {
+    sortDatasetByColumn(newTable, nextSortedColumn, sortMode);
+  }
+
+  const newDatasets = {...state.datasets, [dataId]: newTable};
+  const datasetIdsToRefilter = new Set<string>([dataId]);
+
+  // 2. reconcile filters
+  let newFilters = state.filters
+    .map(filter => {
+      const vi = filter.dataId.indexOf(dataId);
+      if (vi === -1) {
+        return filter;
+      }
+
+      // Polygon filters target layers rather than dataset fields, so a column
+      // type change should not reconcile them against the field list.
+      if (filter.type === FILTER_TYPES.polygon) {
+        return filter;
+      }
+
+      const oldName = filter.name[vi];
+      const newName = renames[oldName] ?? oldName;
+      const fieldIdx = newTable.getColumnFieldIdx(newName);
+      const nextFilterType = fieldIdx === -1 ? null : newTable.getColumnFilterProps(newName)?.type;
+
+      if (
+        fieldIdx === -1 ||
+        (filter.dataId.length > 1 && nextFilterType && nextFilterType !== filter.type)
+      ) {
+        // Drop a missing field or detach an incompatible synced member.
+        if (filter.dataId.length === 1) {
+          return null;
+        }
+        filter.dataId.forEach(id => datasetIdsToRefilter.add(id));
+        const detachedFilter = _removeFilterDataIdAtValueIndex(filter, vi, newDatasets);
+        return vi === 0
+          ? reconcileTimelinePlotAfterPrimaryRemoval(detachedFilter, newDatasets)
+          : detachedFilter;
+      }
+
+      // column present (possibly renamed): re-resolve name/fieldIdx/domain
+      let {filter: updated} = applyFilterFieldName(filter, newDatasets, dataId, newName, vi, {
+        mergeDomain: vi > 0
+      });
+      if (!updated) {
+        return null;
+      }
+      const leavingTimeFilter =
+        filter.type === FILTER_TYPES.timeRange && updated.type !== FILTER_TYPES.timeRange;
+
+      const oldEndName = toArray((filter as TimeRangeFilter).endName)[vi];
+      if (updated.type === FILTER_TYPES.timeRange && oldEndName) {
+        const endName = renames[oldEndName] ?? oldEndName;
+        updated =
+          applyTimeFilterEndFieldName(updated, newDatasets, dataId, endName, vi).filter ??
+          applyTimeFilterEndFieldName(updated, newDatasets, dataId, null, vi).filter ??
+          updated;
+      }
+
+      // Time plots only accept numeric y-axis fields. Re-resolve the complete
+      // field so type and fieldIdx also follow a schema change.
+      let yAxis = updated.yAxis;
+      if (vi === 0 && updated.yAxis?.name) {
+        const yAxisName = renames[updated.yAxis.name] ?? updated.yAxis.name;
+        const yAxisField = newFieldsByName.get(yAxisName);
+        yAxis = yAxisField && FILTER_PLOT_Y_AXIS_TYPES.has(yAxisField.type) ? yAxisField : null;
+      }
+
+      let nextFilter = {
+        ...updated,
+        yAxis,
+        ...(updated.yAxis && !yAxis
+          ? {plotType: {...updated.plotType, type: PLOT_TYPES.histogram}}
+          : {}),
+        // clamp the user's previous selection into the new domain instead of
+        // resetting it to the full range
+        value: adjustValueToFilterDomain(filter.value, updated)
+      };
+      if (leavingTimeFilter) {
+        nextFilter = clearTimelineFilterState(nextFilter);
+      } else if (vi === 0 && nextFilter.type === FILTER_TYPES.timeRange) {
+        const groupBy = nextFilter.plotType.groupBy;
+        if (groupBy && renames[groupBy.fieldName]) {
+          nextFilter.plotType = {
+            ...nextFilter.plotType,
+            groupBy: {...groupBy, fieldName: renames[groupBy.fieldName]}
+          };
+        }
+        // Timeline bins can remain identical while y-axis or group-by values
+        // change, so do not reuse the old series cache after a data rebuild.
+        nextFilter = {...nextFilter, lineChart: undefined};
+      }
+      // Keep existing plots; time plots are rebuilt after filtering below.
+      return filter.type === nextFilter.type || nextFilter.type === FILTER_TYPES.timeRange
+        ? nextFilter
+        : updateFilterPlot(newDatasets, nextFilter, dataId, state.layers);
+    })
+    .filter(Boolean) as Filter[];
+
+  // 3. reconcile layers
+  const layersToRemove: string[] = [];
+  const newLayers = state.layers.map(layer => {
+    if (layer.config.dataId !== dataId) {
+      return layer;
+    }
+    const reconciled = reconcileLayerWithNewSchema(layer, renames, newTable, state);
+    if (reconciled) {
+      return reconciled;
+    }
+    layersToRemove.push(layer.id);
+    return layer; // placeholder, dropped via removeLayerUpdater below
+  });
+
+  // Polygon filters reference layers, not fields. Preserve them for schema
+  // edits that keep their target layers, but remove invalid targets before
+  // rebuilding filter records when a required layer column was deleted.
+  const removedLayerIds = new Set(layersToRemove);
+  if (removedLayerIds.size) {
+    newFilters = newFilters.flatMap(filter => {
+      if (
+        filter.type !== FILTER_TYPES.polygon ||
+        !filter.layerId?.some(id => removedLayerIds.has(id))
+      ) {
+        return [filter];
+      }
+      filter.dataId.forEach(id => datasetIdsToRefilter.add(id));
+      const layerId = filter.layerId.filter(id => !removedLayerIds.has(id));
+      return layerId.length ? [{...filter, layerId}] : [];
+    });
+  }
+
+  // Reassign GPU channels now that the filter list is settled.
+  newFilters = newFilters.map(filter =>
+    filter.gpu ? assignGpuChannel(setFilterGpuMode(filter, newFilters), newFilters) : filter
+  );
+
+  // 4. rebuild the table's filter state using only layers that will survive
+  const survivingLayers = newLayers.filter(layer => !removedLayerIds.has(layer.id));
+  const filteredDatasets = applyFiltersToDatasets(
+    Array.from(datasetIdsToRefilter),
+    newDatasets,
+    newFilters,
+    survivingLayers
+  );
+
+  // 5. reconcile tooltip fieldsToShow
+  let interactionConfig = state.interactionConfig;
+  const tooltip = interactionConfig?.tooltip;
+  const fieldsToShow = tooltip?.config?.fieldsToShow?.[dataId];
+  if (fieldsToShow) {
+    const nextFieldsToShow = fieldsToShow.flatMap(f => {
+      const name = renames[f.name] ?? f.name;
+      return newFieldsByName.has(name) ? [{...f, name}] : [];
+    });
+    interactionConfig = {
+      ...interactionConfig,
+      tooltip: {
+        ...tooltip,
+        config: {
+          ...tooltip.config,
+          fieldsToShow: {...tooltip.config.fieldsToShow, [dataId]: nextFieldsToShow}
+        }
+      }
+    };
+  }
+
+  let nextState = {
+    ...state,
+    datasets: filteredDatasets,
+    filters: newFilters,
+    layers: newLayers,
+    interactionConfig,
+    charts: remapChartsForDataset(state.charts, dataId, renames, newFieldsByName)
+  };
+
+  // 6. drop layers that lost their required columns
+  nextState = layersToRemove.reduce((accu, id) => removeLayerUpdater(accu, {id}), nextState);
+
+  // Filtering and polygon-layer removal can change the rows behind timeline
+  // plots, so rebuild their cached bins/series from the reconciled state.
+  nextState = updateFilterPlotsAfterFiltering(nextState, Array.from(datasetIdsToRefilter));
+
+  // 7. recompute layer domains + data for the updated dataset
+  nextState = updateAllLayerDomainData(nextState, dataId);
+
+  return nextState;
+}
+
+/**
+ * Rename a column's stored identity (`field.name`) and every layer, filter,
+ * tooltip, and chart reference that used the old name.
+ */
+export function renameTableColumnUpdater(
+  state: VisState,
+  action: VisStateActions.RenameTableColumnUpdaterAction
+): VisState {
+  const {dataId, fieldName, newName} = action;
+  const dataset = state.datasets[dataId];
+  if (!dataset || !canMutateDatasetSchema(dataset)) {
+    return state;
+  }
+  const payload = buildRenameColumnData(dataset, fieldName, newName);
+  if (!payload) {
+    return state;
+  }
+  return updateDatasetUpdater(state, {
+    dataId,
+    data: payload.data,
+    renames: payload.renames
+  });
+}
+
+/**
+ * Convert a complete column before committing its new type. A failed value
+ * leaves the table and every reference unchanged.
+ */
+export function changeTableColumnTypeUpdater(
+  state: VisState,
+  action: VisStateActions.ChangeTableColumnTypeUpdaterAction
+): VisState {
+  const {dataId, fieldName, newType} = action;
+  const dataset = state.datasets[dataId];
+  if (!dataset || !canMutateDatasetSchema(dataset)) {
+    return state;
+  }
+  const result = buildChangeColumnTypeData(dataset, fieldName, newType);
+  if (!result) {
+    return state;
+  }
+  if (result.error) {
+    return withTask(
+      state,
+      ACTION_TASK_ADD_NOTIFICATION().map(() =>
+        addNotification(
+          errorNotification({
+            id: `column-type-${dataId}-${fieldName}`,
+            message: `Cannot change “${fieldName}” to ${newType}: ${formatColumnTypeConversionError(
+              result.error
+            )}. No values were changed.`
+          })
+        )
+      )
+    );
+  }
+  return updateDatasetUpdater(state, {
+    dataId,
+    data: result.payload.data,
+    renames: result.payload.renames
+  });
+}
+
+/**
+ * Drop a column and the layers, filters, and other references that required it.
+ * The last remaining column is kept.
+ */
+export function deleteTableColumnUpdater(
+  state: VisState,
+  action: VisStateActions.DeleteTableColumnUpdaterAction
+): VisState {
+  const {dataId, fieldName} = action;
+  const dataset = state.datasets[dataId];
+  if (!dataset || !canMutateDatasetSchema(dataset)) {
+    return state;
+  }
+  const payload = buildDeleteColumnData(dataset, fieldName);
+  if (!payload) {
+    return state;
+  }
+  return updateDatasetUpdater(state, {
+    dataId,
+    data: payload.data,
+    renames: payload.renames
+  });
 }
 
 /**
@@ -2687,30 +5339,113 @@ export function closeSpecificMapAtIndex<S extends VisState>(
  * @memberof visStateUpdaters
  * @public
  */
+let nextFileLoadId = 1;
+
+function createFileLoadId(): number {
+  const loadId = nextFileLoadId;
+  nextFileLoadId += 1;
+  return loadId;
+}
+
+function finishFileLoad(
+  onFinish: (payload: any, options?: VisStateActions.LoadFilesOptions) => any,
+  fileCache: any[],
+  options: VisStateActions.LoadFilesOptions | undefined,
+  loadId: number
+) {
+  const action = options ? onFinish(fileCache, options) : onFinish(fileCache);
+  return {...action, loadId};
+}
+
 export const loadFilesUpdater = (
   state: VisState,
   action: VisStateActions.LoadFilesUpdaterAction
 ): VisState => {
-  const {files, onFinish = loadFilesSuccess} = action;
+  const {files, onFinish = loadFilesSuccess, options} = action;
   if (!files.length) {
     return state;
   }
 
-  const fileLoadingProgress = Array.from(files).reduce(
+  const companionFiles = Array.from(files);
+  const filesToLoad = getFilesToParse(companionFiles);
+
+  // Another drop while a deferred parse is running must join that load.
+  // Replacing `fileLoading` makes the in-flight file finish against the new
+  // cache and drop the files that were already being parsed.
+  if (state.fileLoading && state.fileLoading.options?.deferAddToMap && options?.deferAddToMap) {
+    return appendDeferredFileLoad(state, {filesToLoad, companionFiles});
+  }
+
+  if (!filesToLoad.length) {
+    return state;
+  }
+
+  // A deferred load is another batch for the same Add Data click. Keep files
+  // already staged, and keep their error cards, instead of starting over.
+  const previousErrors =
+    options?.deferAddToMap && state.fileLoadingProgress
+      ? Object.fromEntries(
+          Object.entries(state.fileLoadingProgress).filter(([, value]) => value?.error)
+        )
+      : {};
+
+  const fileLoadingProgress = filesToLoad.reduce(
     (accu, f, i) => merge_(initialFileLoadingProgress(f, i))(accu),
-    {}
+    previousErrors
   );
 
   const fileLoading = {
+    loadId: createFileLoadId(),
     fileCache: [],
-    filesToLoad: files,
-    onFinish
+    filesToLoad,
+    companionFiles,
+    onFinish,
+    ...(options ? {options} : {})
   };
 
-  const nextState = merge_({fileLoadingProgress, fileLoading})(state);
+  const nextState = merge_({
+    fileLoadingProgress,
+    fileLoading,
+    ...(options?.deferAddToMap ? {} : {stagedToAdd: null})
+  })(state);
 
   return loadNextFileUpdater(nextState);
 };
+
+/**
+ * Add a drop to the deferred load that is already parsing.
+ * The current file keeps its cache; the new files run after it.
+ */
+function appendDeferredFileLoad(
+  state: VisState,
+  {
+    filesToLoad,
+    companionFiles
+  }: {
+    filesToLoad: File[];
+    companionFiles: File[];
+  }
+): VisState {
+  const loading = state.fileLoading;
+  if (!loading || (!filesToLoad.length && !companionFiles.length)) {
+    return state;
+  }
+
+  const fileLoadingProgress = filesToLoad.reduce(
+    (accu, file, index) => merge_(initialFileLoadingProgress(file, index))(accu),
+    state.fileLoadingProgress
+  );
+
+  return {
+    ...state,
+    fileLoadingProgress,
+    fileLoading: {
+      ...loading,
+      filesToLoad: [...Array.from(loading.filesToLoad), ...filesToLoad],
+      companionFiles: [...(loading.companionFiles || []), ...companionFiles]
+    }
+  };
+}
 
 /**
  * Sucessfully loaded one file, move on to the next one
@@ -2725,7 +5460,7 @@ export function loadFileStepSuccessUpdater(
     return state;
   }
   const {fileName, fileCache} = action;
-  const {filesToLoad, onFinish} = state.fileLoading;
+  const loadId = state.fileLoading.loadId;
   const stateWithProgress = updateFileLoadingProgressUpdater(state, {
     fileName,
     progress: {percent: 1, message: 'Done'}
@@ -2734,9 +5469,11 @@ export function loadFileStepSuccessUpdater(
   // save processed file to fileCache
   const stateWithCache = pick_('fileLoading')(merge_({fileCache}))(stateWithProgress);
 
+  // Decide after the pause, and only for this load. A drop during these
+  // 200ms joins the queue; cancel or a newer load makes this continuation stale.
   return withTask(
     stateWithCache,
-    DELAY_TASK(200).map(filesToLoad.length ? loadNextFile : () => onFinish(fileCache))
+    DELAY_TASK(200).map(() => loadNextFile(loadId))
   );
 }
 
@@ -2747,11 +5484,18 @@ export function loadFileStepSuccessUpdater(
  * @memberof visStateUpdaters
  * @public
  */
-export function loadNextFileUpdater(state: VisState): VisState {
-  if (!state.fileLoading) {
+export function loadNextFileUpdater(state: VisState, action?: {loadId?: number}): VisState {
+  const loadId = action?.loadId;
+  if (!state.fileLoading || (loadId != null && state.fileLoading.loadId !== loadId)) {
     return state;
   }
-  const {filesToLoad} = state.fileLoading;
+  const {filesToLoad, onFinish, fileCache, options, loadId: currentLoadId} = state.fileLoading;
+  if (!filesToLoad.length) {
+    return withTask(
+      state,
+      ACTION_TASK().map(() => finishFileLoad(onFinish, fileCache, options, currentLoadId))
+    );
+  }
   const [file, ...remainingFilesToLoad] = filesToLoad;
 
   // save filesToLoad to state
@@ -2763,34 +5507,160 @@ export function loadNextFileUpdater(state: VisState): VisState {
   });
 
   const {loaders, loadOptions} = state;
+  if (isZipFileName(file.name)) {
+    return withTask(
+      stateWithProgress,
+      EXPAND_ZIP_TASK({file, extensions: datasetExtensionsFromLoaders(loaders)}).bimap(
+        expansion =>
+          expandZipArchiveSuccess({
+            loadId: currentLoadId,
+            archiveName: file.name,
+            expansion
+          }),
+        err => loadFilesErr(file.name, err, currentLoadId)
+      )
+    );
+  }
   return withTask(
     stateWithProgress,
     makeLoadFileTask(
       file,
       nextState.fileLoading && nextState.fileLoading.fileCache,
       loaders,
-      loadOptions
+      loadOptions,
+      nextState.fileLoading ? nextState.fileLoading.companionFiles : undefined,
+      options
     )
   );
 }
 
-export function makeLoadFileTask(file, fileCache, loaders: Loader[] = [], loadOptions = {}) {
-  return LOAD_FILE_TASK({file, fileCache, loaders, loadOptions}).bimap(
+function datasetExtensionsFromLoaders(
+  loaders: Array<{extensions?: readonly string[]}> = []
+): string[] {
+  const extensions: string[] = [];
+  const seen = new Set<string>();
+  for (const loader of loaders) {
+    for (const extension of loader?.extensions || []) {
+      const ext = String(extension).replace(/^\./, '').trim().toLowerCase();
+      if (!ext || ext === 'zip' || seen.has(ext)) {
+        continue;
+      }
+      seen.add(ext);
+      extensions.push(ext);
+    }
+  }
+  return extensions;
+}
+
+function companionFilesForArchive(expansion: ZipArchiveExpansion, existing?: File[]): File[] {
+  const extracted =
+    expansion.kind === 'shapefile'
+      ? [expansion.shapefile, ...expansion.companions]
+      : [...expansion.datasets, ...expansion.companions];
+  return [...extracted, ...(existing || [])];
+}
+
+function withoutFileLoadingProgressEntry(
+  progress: VisState['fileLoadingProgress'],
+  fileName: string
+): VisState['fileLoadingProgress'] {
+  if (!progress || !Object.prototype.hasOwnProperty.call(progress, fileName)) {
+    return progress;
+  }
+  const next = {...progress};
+  delete next[fileName];
+  return next;
+}
+
+/**
+ * Apply an unpacked zip. One shapefile keeps the archive name. Any other
+ * mix is queued as one dataset per supported member.
+ */
+export function expandZipArchiveSuccessUpdater(
+  state: VisState,
+  action: VisStateActions.ExpandZipArchiveSuccessAction
+): VisState {
+  const loading = state.fileLoading;
+  if (!loading || loading.loadId !== action.loadId) {
+    return state;
+  }
+  const {archiveName, expansion} = action;
+  const companionFiles = companionFilesForArchive(expansion, loading.companionFiles);
+
+  if (expansion.kind === 'shapefile') {
+    const nextState = pick_('fileLoading')(merge_({companionFiles}))(state);
+    const {loaders, loadOptions} = state;
+    return withTask(
+      nextState,
+      makeLoadFileTask(
+        expansion.shapefile,
+        nextState.fileLoading && nextState.fileLoading.fileCache,
+        loaders,
+        loadOptions,
+        companionFiles,
+        loading.options,
+        archiveName
+      )
+    );
+  }
+
+  const datasets = expansion.datasets;
+  const filesToLoad = [...datasets, ...Array.from(loading.filesToLoad)];
+  const fileLoadingProgress = datasets.reduce(
+    (accu, file, index) => merge_(initialFileLoadingProgress(file, index))(accu),
+    withoutFileLoadingProgressEntry(state.fileLoadingProgress, archiveName)
+  );
+  const nextState = {
+    ...state,
+    fileLoadingProgress,
+    fileLoading: {
+      ...loading,
+      filesToLoad,
+      companionFiles
+    }
+  };
+  return loadNextFileUpdater(nextState, {loadId: action.loadId});
+}
+
+export function makeLoadFileTask(
+  file,
+  fileCache,
+  loaders: Loader[] = [],
+  loadOptions = {},
+  companionFiles?: File[],
+  addDataOptions?: VisStateActions.LoadFilesOptions,
+  fileName?: string
+) {
+  const displayName = fileName || file.name;
+  return LOAD_FILE_TASK({
+    file,
+    fileCache,
+    loaders,
+    loadOptions,
+    companionFiles,
+    ...(fileName ? {fileName} : {})
+  }).bimap(
     // prettier ignore
     // success
     gen =>
       nextFileBatch({
         gen,
-        fileName: file.name,
+        fileName: displayName,
         onFinish: result =>
           processFileContent({
-            content: result,
+            content: {
+              ...result,
+              ...(addDataOptions?.deferAddToMap && getApplicationConfig().useArrowProgressiveLoading
+                ? {prepareProgressiveReplay: true}
+                : {})
+            },
             fileCache
-          })
+          }),
+        ...(addDataOptions ? {options: addDataOptions} : {})
       }),
 
     // error
-    err => loadFilesErr(file.name, err)
+    err => loadFilesErr(displayName, err)
   );
 }
 
@@ -2840,7 +5710,7 @@ export function parseProgress(prevProgress = {}, progress) {
 export const nextFileBatchUpdater = (
   state: VisState,
   {
-    payload: {gen, fileName, progress, accumulated, onFinish}
+    payload: {gen, fileName, progress, accumulated, onFinish, options}
   }: VisStateActions.NextFileBatchUpdaterAction
 ): VisState => {
   const stateWithProgress = updateFileLoadingProgressUpdater(state, {
@@ -2848,13 +5718,21 @@ export const nextFileBatchUpdater = (
     progress: parseProgress(state.fileLoadingProgress[fileName], progress)
   });
 
+  const deferAddToMap = Boolean(options?.deferAddToMap);
+
   return withTask(stateWithProgress, [
     ...(getApplicationConfig().useArrowProgressiveLoading &&
+    !deferAddToMap &&
     fileName.endsWith('arrow') &&
     accumulated?.data?.length > 0
       ? [
-          PROCESS_FILE_DATA({content: accumulated, fileCache: []}).bimap(
-            result => loadFilesSuccess(result),
+          // Skip compaction while batches are still arriving. The completed
+          // file is compacted once in processFileContent.
+          PROCESS_FILE_DATA({
+            content: {...accumulated, skipArrowCompact: true},
+            fileCache: []
+          }).bimap(
+            result => (options ? loadFilesSuccess(result, options) : loadFilesSuccess(result)),
             err => loadFilesErr(fileName, err)
           )
         ]
@@ -2868,7 +5746,8 @@ export const nextFileBatchUpdater = (
               fileName,
               progress: value.progress,
               accumulated: value,
-              onFinish
+              onFinish,
+              ...(options ? {options} : {})
             });
       },
       err => loadFilesErr(fileName, err)
@@ -2881,26 +5760,38 @@ export const nextFileBatchUpdater = (
  * @memberof visStateUpdaters
  * @public
  */
+/**
+ * Drop files waiting on the Add Data button and abort an in-progress modal load.
+ * @memberof visStateUpdaters
+ * @public
+ */
+export const clearStagedLoadedFilesUpdater = (state: VisState): VisState => ({
+  ...state,
+  fileLoading: false,
+  fileLoadingProgress: {},
+  stagedToAdd: null
+});
+
 export const loadFilesErrUpdater = (
   state: VisState,
-  {error, fileName}: VisStateActions.LoadFilesErrUpdaterAction
+  {error, fileName, loadId: errorLoadId}: VisStateActions.LoadFilesErrUpdaterAction
 ): VisState => {
-  // update ui with error message
-  Console.warn(error);
-  if (!state.fileLoading) {
+  if (!state.fileLoading || (errorLoadId != null && state.fileLoading.loadId !== errorLoadId)) {
     return state;
   }
-  const {filesToLoad, onFinish, fileCache} = state.fileLoading;
+  // update ui with error message
+  Console.warn(error);
+  const loadId = state.fileLoading.loadId;
 
   const nextState = updateFileLoadingProgressUpdater(state, {
     fileName,
     progress: {error}
   });
 
-  // kick off next file or finish
+  // Same pause as a successful file. Re-check this load's queue when it ends.
   return withTask(
     nextState,
-    DELAY_TASK(200).map(filesToLoad.length ? loadNextFile : () => onFinish(fileCache))
+    DELAY_TASK(200).map(() => loadNextFile(loadId))
   );
 };
 
@@ -2927,13 +5818,36 @@ export const applyCPUFilterUpdater = (
 export const setMapInfoUpdater = (
   state: VisState,
   action: VisStateActions.SetMapInfoUpdaterAction
-): VisState => ({
-  ...state,
-  mapInfo: {
-    ...state.mapInfo,
-    ...action.info
-  }
-});
+): VisState => {
+  const next = {...state.mapInfo, ...action.info};
+  return {
+    ...state,
+    mapInfo: {
+      title: optionalMapText(next.title),
+      description: optionalMapText(next.description)
+    }
+  };
+};
+/** Remove automatic Points duplicated by specialized layers using the same lat/lng fields. */
+function deduplicateAutoLayers(layers: Layer[]) {
+  return layers.filter(
+    point =>
+      Object.getPrototypeOf(point) !== LayerClasses.point.prototype ||
+      !layers.some(
+        specialized =>
+          (Object.getPrototypeOf(specialized) === LayerClasses.icon.prototype ||
+            Object.getPrototypeOf(specialized) === LayerClasses.flowField.prototype) &&
+          specialized.config.dataId === point.config.dataId &&
+          ['lat', 'lng'].every(
+            column =>
+              specialized.config.columns[column]?.fieldIdx >= 0 &&
+              specialized.config.columns[column]?.fieldIdx ===
+                point.config.columns[column]?.fieldIdx
+          )
+      )
+  );
+}
+
 /**
  * Helper function to update All layer domain and layer data of state
  */
@@ -2944,7 +5858,7 @@ export function addDefaultLayers(
   const empty: Layer[] = [];
   const defaultLayers = Object.values(datasets).reduce((accu: Layer[], dataset) => {
     const foundLayers = findDefaultLayer(dataset, state.layerClasses);
-    return foundLayers && foundLayers.length ? accu.concat(foundLayers) : accu;
+    return accu.concat(deduplicateAutoLayers(foundLayers));
   }, empty);
 
   return {
@@ -3064,7 +5978,7 @@ export function updateAnimationDomain<S extends VisState>(state: S): S {
       accu.push(...(layer.config.animation.timeSteps || []));
       return accu;
     }, [])
-  ).sort();
+  ).sort((a, b) => a - b);
 
   mergedTimeSteps = mergedTimeSteps.length ? mergedTimeSteps : null;
 
@@ -3113,14 +6027,24 @@ export function updateAnimationDomain<S extends VisState>(state: S): S {
 export const setEditorModeUpdater = (
   state: VisState,
   {mode}: VisStateActions.SetEditorModeUpdaterAction
-): VisState => ({
-  ...state,
-  editor: {
-    ...state.editor,
-    mode,
-    selectedFeature: null
+): VisState => {
+  const sketchesEnabled = getApplicationConfig().enableDrawOnMapSketches;
+  if (
+    !sketchesEnabled &&
+    (mode === EDITOR_MODES.DRAW_POINT || mode === EDITOR_MODES.DRAW_LINESTRING)
+  ) {
+    return state;
   }
-});
+
+  return {
+    ...state,
+    editor: {
+      ...state.editor,
+      mode,
+      selectedFeature: null
+    }
+  };
+};
 
 // const featureToFilterValue = (feature) => ({...feature, id: feature.id});
 /**
@@ -3139,7 +6063,12 @@ export function setFeaturesUpdater(
       ...state.editor,
       // only save none filter features to editor
       features: features.filter(f => !getFilterIdInFeature(f)),
-      mode: lastFeature && lastFeature.properties?.isClosed ? EDITOR_MODES.EDIT : state.editor.mode
+      mode:
+        lastFeature && lastFeature.properties?.isClosed
+          ? lastFeature.properties?.shape === 'Rectangle'
+            ? state.editor.mode
+            : EDITOR_MODES.EDIT
+          : state.editor.mode
     }
   };
 
@@ -3158,7 +6087,7 @@ export function setFeaturesUpdater(
   const filterId = feature && getFilterIdInFeature(feature);
   if (filterId && feature) {
     // add bbox for polygon filter to speed up filtering
-    if (feature.properties) feature.properties.bbox = bbox(feature);
+    if (feature.properties) feature.properties.bbox = bbox(feature as unknown as AllGeoJSON);
     const featureValue = featureToFilterValue(feature, filterId);
     const filterIdx = state.filters.findIndex(fil => fil.id === filterId);
     // @ts-ignore
@@ -3170,6 +6099,78 @@ export function setFeaturesUpdater(
   }
 
   return newState;
+}
+
+function findEditorFeature(state: VisState, feature?: Feature | null): Feature | null {
+  if (!feature?.id) {
+    return feature || null;
+  }
+  if (state.editor.selectedFeature?.id === feature.id) {
+    return state.editor.selectedFeature;
+  }
+  const fromEditor = state.editor.features.find(item => item.id === feature.id);
+  if (fromEditor) {
+    return fromEditor;
+  }
+  const filterId = getFilterIdInFeature(feature);
+  if (filterId) {
+    const filter = state.filters.find(item => item.id === filterId);
+    if (filter?.value) {
+      return filter.value;
+    }
+  }
+  return feature;
+}
+
+/**
+ * Set user-facing GeoJSON properties on a sketch or polygon-filter feature.
+ * @memberof visStateUpdaters
+ */
+export function setEditorFeaturePropertiesUpdater(
+  state: VisState,
+  {feature, properties}: VisStateActions.SetEditorFeaturePropertiesUpdaterAction
+): VisState {
+  if (!getApplicationConfig().enableDrawOnMapSketches) {
+    return state;
+  }
+
+  const source = findEditorFeature(state, feature);
+  if (!source?.id) {
+    return state;
+  }
+
+  const nextFeature = mergeUserFeatureProperties(source, properties);
+  const filterId = getFilterIdInFeature(nextFeature);
+  const nextEditor = {
+    ...state.editor,
+    features: filterId
+      ? state.editor.features
+      : state.editor.features.map(item => (item.id === nextFeature.id ? nextFeature : item)),
+    selectedFeature:
+      state.editor.selectedFeature?.id === nextFeature.id
+        ? nextFeature
+        : state.editor.selectedFeature
+  };
+
+  const nextState = {
+    ...state,
+    editor: nextEditor
+  };
+
+  if (!filterId) {
+    return nextState;
+  }
+
+  const filterIdx = state.filters.findIndex(item => item.id === filterId);
+  if (filterIdx < 0) {
+    return nextState;
+  }
+
+  return setFilterUpdater(nextState, {
+    idx: filterIdx,
+    prop: 'value',
+    value: featureToFilterValue(nextFeature, filterId)
+  });
 }
 
 /**
@@ -3187,7 +6188,7 @@ export const setSelectedFeatureUpdater = (
       ...feature,
       properties: {
         ...feature.properties,
-        bbox: bbox(feature)
+        bbox: bbox(feature as unknown as AllGeoJSON)
       }
     };
   }
@@ -3288,6 +6289,20 @@ export function setPolygonFilterLayerUpdater(
       ? // if layer is included, remove it
         layerId.filter(l => l !== layer.id)
       : [...layerId, layer.id];
+
+    // Last layer removed: turn the filter polygon back into a sketch
+    if (!newLayerId.length) {
+      const sketchFeature = toSketchFeature(feature);
+      const stateWithoutFilter = removeFilterUpdater(newState, {idx: filterIdx});
+      return {
+        ...stateWithoutFilter,
+        editor: {
+          ...stateWithoutFilter.editor,
+          features: [...stateWithoutFilter.editor.features, sketchFeature],
+          selectedFeature: sketchFeature
+        }
+      };
+    }
   } else {
     // if we haven't create the polygon filter, create it
     const newFilter = generatePolygonFilter([], feature);
@@ -3309,6 +6324,42 @@ export function setPolygonFilterLayerUpdater(
     idx: filterIdx,
     prop: 'layerId',
     value: newLayerId
+  });
+}
+
+/**
+ * Apply polygon filter to all visible layers
+ * @memberof visStateUpdaters
+ */
+export function setPolygonFilterAllLayersUpdater(
+  state: VisState,
+  payload: VisStateActions.SetPolygonFilterAllLayersUpdaterAction
+): VisState {
+  const {feature} = payload;
+
+  const newFilter = generatePolygonFilter([], feature);
+  const filterIdx = state.filters.length;
+
+  const newState: VisState = {
+    ...state,
+    filters: [...state.filters, newFilter],
+    editor: {
+      ...state.editor,
+      features: state.editor.features.filter(f => f.id !== feature.id),
+      selectedFeature: newFilter.value,
+      mode: EDITOR_MODES.EDIT
+    }
+  };
+
+  const visibleLayerIds = get(payload, 'visibleLayerIds');
+  const allLayerIds = Array.isArray(visibleLayerIds)
+    ? visibleLayerIds
+    : state.layers.filter(l => l.config.isVisible).map(l => l.id);
+
+  return setFilterUpdater(newState, {
+    idx: filterIdx,
+    prop: 'layerId',
+    value: allLayerIds
   });
 }
 
@@ -3352,6 +6403,36 @@ export function pinTableColumnUpdater(
   const newDataset = pinTableColumns(dataset, column);
 
   return set(['datasets', dataId], newDataset, state);
+}
+
+/**
+ * @memberof visStateUpdaters
+ * @public
+ */
+export function toggleTableColumnHiddenUpdater(
+  state: VisState,
+  {dataId, column}: VisStateActions.ToggleTableColumnHiddenUpdaterAction
+): VisState {
+  const dataset = state.datasets[dataId];
+  if (!dataset) {
+    return state;
+  }
+  return set(['datasets', dataId], toggleHiddenTableColumn(dataset, column), state);
+}
+
+/**
+ * @memberof visStateUpdaters
+ * @public
+ */
+export function showAllTableColumnsUpdater(
+  state: VisState,
+  {dataId}: VisStateActions.ShowAllTableColumnsUpdaterAction
+): VisState {
+  const dataset = state.datasets[dataId];
+  if (!dataset) {
+    return state;
+  }
+  return set(['datasets', dataId], showAllTableColumns(dataset), state);
 }
 
 /**
@@ -3408,23 +6489,190 @@ export function setColumnDisplayFormatUpdater(
 
   const newDataset = copyTableAndUpdate(dataset, {fields: newFields as Field[]});
   let newState = pick_('datasets')(merge_({[dataId]: newDataset}))(state);
+  const textLabelLayerIndexes: number[] = [];
 
-  // update colorField displayFormat
+  // Layer configs retain their own field objects, so keep those copies in sync
+  // with the display format stored on the dataset field.
   newState = {
     ...newState,
-    layers: newState.layers.map(layer =>
-      layer.config?.colorField?.name && layer.config.colorField.name in formats
+    layers: newState.layers.map((layer, layerIndex) => {
+      // Column names are not unique across datasets. Only update layers that
+      // belong to the dataset targeted by this action.
+      if (layer.config.dataId !== dataId) {
+        return layer;
+      }
+
+      const colorField = layer.config?.colorField;
+      const updatedColorField =
+        colorField?.name && colorField.name in formats
+          ? {...colorField, displayFormat: formats[colorField.name]}
+          : null;
+      // Text labels also keep field copies instead of reading dataset.fields at render time.
+      const textLabel = layer.config.textLabel.map(label => {
+        const {field} = label;
+        return field?.name && field.name in formats
+          ? {...label, field: {...field, displayFormat: formats[field.name]}}
+          : label;
+      });
+      const updateTextLabel = textLabel.some(
+        (label, index) => label !== layer.config.textLabel[index]
+      );
+      if (updateTextLabel) {
+        textLabelLayerIndexes.push(layerIndex);
+      }
+
+      return updatedColorField || updateTextLabel
         ? layer.updateLayerConfig({
-            colorField: {
-              ...layer.config.colorField,
-              displayFormat: formats[layer.config.colorField.name]
-            }
+            ...(updatedColorField ? {colorField: updatedColorField} : {}),
+            ...(updateTextLabel ? {textLabel} : {})
           })
-        : layer
-    )
+        : layer;
+    })
   };
 
+  if (textLabelLayerIndexes.length) {
+    // Label accessors and character sets are cached in layerData. Rebuild them
+    // immediately so the new format appears without removing and re-adding the label field.
+    const layers = newState.layers.slice();
+    const layerData = newState.layerData.slice();
+    textLabelLayerIndexes.forEach(layerIndex => {
+      const result = calculateLayerData(layers[layerIndex], newState, layerData[layerIndex]);
+      layers[layerIndex] = result.layer;
+      layerData[layerIndex] = result.layerData;
+    });
+    newState = {...newState, layers, layerData};
+  }
+
   return newState;
+}
+
+type LoadColumnStatsTaskPayload = {
+  dataset: VisState['datasets'][string];
+  field: Field;
+};
+
+function getMappedValue(filterProps?: FilterProps | null): unknown[] | undefined {
+  if (filterProps && 'mappedValue' in filterProps && Array.isArray(filterProps.mappedValue)) {
+    return filterProps.mappedValue;
+  }
+  return undefined;
+}
+
+function yieldForPaint(): Promise<void> {
+  return new Promise(resolve => {
+    setTimeout(resolve, 0);
+  });
+}
+
+async function requestDatasetColumnStatistics({dataset, field}: LoadColumnStatsTaskPayload) {
+  // Yield so the data table and per-column loading spinners can paint first.
+  await yieldForPaint();
+  const filterProps = field.filterProps || dataset.getColumnFilterProps(field.name);
+  const mappedValue = getMappedValue(filterProps);
+  const values = mappedValue ?? collectColumnValues(dataset.dataContainer, field.fieldIdx);
+  const result = await getColumnStatistics({
+    values,
+    fieldType: field.type
+  });
+
+  return {result, filterProps};
+}
+
+const LOAD_COLUMN_STATS_TASK = Task.fromPromise(
+  requestDatasetColumnStatistics,
+  'LOAD_COLUMN_STATS_TASK'
+);
+
+/**
+ * Start loading column statistics for one or more fields.
+ * @memberof visStateUpdaters
+ * @public
+ */
+export function loadColumnStatsUpdater(
+  state: VisState,
+  {dataId, fieldName}: VisStateActions.LoadColumnStatsUpdaterAction
+): VisState {
+  const fieldNamesToLoad = toArray(fieldName);
+  const dataset = state.datasets[dataId];
+  const fieldsToLoad = dataset?.fields.filter(f => fieldNamesToLoad.includes(f.name));
+  if (!dataset || !fieldsToLoad.length) {
+    return state;
+  }
+
+  const newFields = dataset.fields.map(field =>
+    fieldNamesToLoad.includes(field.name) ? {...field, isLoadingStats: true} : field
+  );
+  const newDataset = copyTableAndUpdate(dataset, {fields: newFields});
+
+  const tasks = fieldsToLoad.map(f =>
+    LOAD_COLUMN_STATS_TASK({dataset: newDataset, field: f}).bimap(
+      ({result, filterProps}) =>
+        loadColumnStatsSuccess(newDataset.id, f.name, result, filterProps, {
+          fieldType: f.type
+        }),
+      (error: Error) =>
+        loadColumnStatsError(newDataset.id, f.name, error, {
+          fieldType: f.type
+        })
+    )
+  );
+  const nextState = pick_('datasets')(merge_({[dataId]: newDataset}))(state);
+
+  return withTask(nextState, tasks);
+}
+
+/**
+ * Persist loaded column statistics on the field.
+ * @memberof visStateUpdaters
+ * @public
+ */
+export function loadColumnStatsSuccessUpdater(
+  state: VisState,
+  {
+    result,
+    filterProps,
+    dataId,
+    fieldName,
+    fieldType
+  }: VisStateActions.LoadColumnStatsSuccessUpdaterAction
+): VisState {
+  const dataset = state.datasets[dataId];
+  const field = (dataset?.fields || []).find(f => f.name === fieldName);
+  if (!dataset || !field || (fieldType !== undefined && field.type !== fieldType)) {
+    return state;
+  }
+
+  const newFilterProps = {
+    ...filterProps,
+    columnStats: result
+  };
+  const newFields = dataset.fields.map(f =>
+    f.name === fieldName ? {...f, filterProps: newFilterProps, isLoadingStats: false} : f
+  );
+  const newDataset = copyTableAndUpdate(dataset, {fields: newFields});
+  return pick_('datasets')(merge_({[dataId]: newDataset}))(state);
+}
+
+/**
+ * Clear loading flag when column statistics fail.
+ * @memberof visStateUpdaters
+ * @public
+ */
+export function loadColumnStatsErrorUpdater(
+  state: VisState,
+  {error, dataId, fieldName, fieldType}: VisStateActions.LoadColumnStatsErrorUpdaterAction
+): VisState {
+  const dataset = state.datasets[dataId];
+  const field = (dataset?.fields || []).find(f => f.name === fieldName);
+  if (!dataset || !field || (fieldType !== undefined && field.type !== fieldType)) {
+    return state;
+  }
+  Console.error(error);
+  const newFields = dataset.fields.map(f =>
+    f.name === fieldName ? {...f, isLoadingStats: false} : f
+  );
+  const newDataset = copyTableAndUpdate(dataset, {fields: newFields});
+  return pick_('datasets')(merge_({[dataId]: newDataset}))(state);
 }
 
 /**
@@ -3442,6 +6690,213 @@ export function toggleEditorVisibilityUpdater(
       visible: !state.editor.visible
     }
   };
+}
+
+/**
+ * Convert editor sketch features into a GeoJSON dataset/layer and clear the sketches.
+ */
+export function convertEditorFeaturesToLayerUpdater(
+  state: VisState,
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  _action: VisStateActions.ConvertEditorFeaturesToLayerUpdaterAction
+): VisState {
+  if (!getApplicationConfig().enableDrawOnMapSketches) {
+    return state;
+  }
+
+  const features = state.editor.features;
+  if (!features.length) {
+    return state;
+  }
+
+  let data;
+  try {
+    data = processConvertedGeojson(editorFeaturesToFeatureCollection(features));
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return withTask(
+      state,
+      ACTION_TASK_ADD_NOTIFICATION().map(() =>
+        addNotification(
+          errorNotification({
+            message: `Failed to convert drawn geometry to a layer: ${message}`,
+            id: 'convert-editor-features'
+          })
+        )
+      )
+    );
+  }
+
+  const clearedState: VisState = {
+    ...state,
+    editor: {
+      ...state.editor,
+      features: [],
+      selectedFeature: null,
+      mode: EDITOR_MODES.EDIT
+    }
+  };
+
+  const labelId = Math.floor(Math.random() * 90) + 10;
+
+  return updateVisDataUpdater(clearedState, {
+    datasets: {
+      info: {
+        id: `drawn-geometry-${generateHashId(6)}`,
+        label: `Drawn Geometry ${labelId}`
+      },
+      data
+    },
+    options: {
+      keepExistingConfig: true,
+      centerMap: false,
+      autoCreateLayers: true
+    }
+  });
+}
+
+/**
+ * Copy in-memory rows (or loaded vector-tile features) inside the selected
+ * Draw on Map polygon into a new dataset. Raster tiles download a PNG clip and a
+ * GeoJSON sidecar (bbox rectangle + stats) instead of creating a dataset.
+ */
+export function extractDataFromFeatureUpdater(
+  state: VisState,
+  {layerId}: VisStateActions.ExtractDataFromFeatureUpdaterAction
+): VisState {
+  const feature = state.editor.selectedFeature;
+  const layer = state.layers.find(l => l.id === layerId);
+  const dataId = layer?.config.dataId;
+  let dataset = dataId ? state.datasets[dataId] : null;
+
+  if (!layer || !dataset || !dataId) {
+    return state;
+  }
+
+  const isTiledExtract = isVectorTileExtractLayer(layer) || isRasterTileExtractLayer(layer);
+
+  // GPU range/time filters are not reflected in filteredIndex; evaluate them on CPU
+  // the same way export data does, then clip the result to the drawing.
+  if (!isTiledExtract) {
+    state = filterDatasetCPU(state, dataId);
+    dataset = state.datasets[dataId];
+    if (!dataset) {
+      return state;
+    }
+  }
+
+  let extracted;
+  try {
+    extracted = extractRowsInsideFeature({layer, dataset, feature});
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return withTask(
+      state,
+      ACTION_TASK_ADD_NOTIFICATION().map(() =>
+        addNotification(
+          errorNotification({
+            message: `Failed to extract data: ${message}`,
+            id: 'extract-data-from-feature'
+          })
+        )
+      )
+    );
+  }
+
+  if (!extracted) {
+    return state;
+  }
+
+  if (!extracted.rowCount) {
+    return withTask(
+      state,
+      ACTION_TASK_ADD_NOTIFICATION().map(() =>
+        addNotification(
+          errorNotification({
+            message: isRasterTileExtractLayer(layer)
+              ? 'No loaded raster pixels found inside the selected drawing'
+              : isVectorTileExtractLayer(layer)
+              ? 'No loaded vector tile features found inside the selected drawing'
+              : 'No rows found inside the selected drawing',
+            id: 'extract-data-from-feature-empty'
+          })
+        )
+      )
+    );
+  }
+
+  if (isRasterTileExtractLayer(layer)) {
+    const polygon = feature;
+    const download =
+      typeof (layer as any).downloadClip === 'function'
+        ? Promise.resolve((layer as any).downloadClip(polygon))
+        : Promise.resolve({png: false, json: false});
+    return withTask(
+      state,
+      UNWRAP_TASK(download).bimap(
+        (result: {png?: boolean} | null) =>
+          addNotification(
+            result?.png
+              ? successNotification({
+                  message: 'Downloaded raster clip image and stats file',
+                  id: 'extract-raster-clip'
+                })
+              : errorNotification({
+                  message: 'Failed to download raster clip image',
+                  id: 'extract-raster-clip'
+                })
+          ),
+        err =>
+          addNotification(
+            errorNotification({
+              message: `Failed to download raster clip: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+              id: 'extract-raster-clip'
+            })
+          )
+      )
+    );
+  }
+
+  let data;
+  try {
+    data =
+      extracted.kind === 'geojson'
+        ? processConvertedGeojson({
+            type: 'FeatureCollection',
+            features: extracted.features
+          })
+        : {fields: extracted.fields, rows: extracted.rows};
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return withTask(
+      state,
+      ACTION_TASK_ADD_NOTIFICATION().map(() =>
+        addNotification(
+          errorNotification({
+            message: `Failed to extract data: ${message}`,
+            id: 'extract-data-from-feature'
+          })
+        )
+      )
+    );
+  }
+
+  return updateVisDataUpdater(state, {
+    datasets: {
+      info: {
+        id: `extract-${generateHashId(6)}`,
+        label: `Extracted ${dataset.label}`
+      },
+      data
+    },
+    options: {
+      keepExistingConfig: true,
+      centerMap: false,
+      autoCreateLayers: true
+    }
+  });
 }
 
 export function setFilterAnimationTimeConfigUpdater(
@@ -3733,11 +7188,56 @@ export const setLoadingIndicatorUpdater = (
     loadingIndicatorValue = 0;
   }
 
+  const nextValue = Math.max(loadingIndicatorValue + change, 0);
   return {
     ...state,
-    loadingIndicatorValue: Math.max(loadingIndicatorValue + change, 0)
+    loadingIndicatorValue: nextValue,
+    ...(nextValue === 0 &&
+    (Object.keys(state.loadingProgress || {}).length ||
+      Object.keys(state.loadingProcessing || {}).length)
+      ? {loadingProgress: {}, loadingProcessing: {}}
+      : {})
   };
 };
+
+/**
+ * Record download progress for an in-flight remote dataset hydrate.
+ * @memberof visStateUpdaters
+ * @public
+ */
+export function setLoadingProgressUpdater(
+  state: VisState,
+  {id, percent, phase}: VisStateActions.SetLoadingProgressUpdaterAction
+): VisState {
+  if ((state.loadingIndicatorValue || 0) <= 0) {
+    return state;
+  }
+  const nextPercent = Number.isFinite(percent)
+    ? Math.max(0, Math.min(100, Math.round(percent)))
+    : 0;
+  const processing = phase === 'processing';
+  if (
+    state.loadingProgress?.[id] === nextPercent &&
+    Boolean(state.loadingProcessing?.[id]) === processing
+  ) {
+    return state;
+  }
+  return {
+    ...state,
+    loadingProgress: {
+      ...state.loadingProgress,
+      [id]: nextPercent
+    },
+    ...(processing
+      ? {
+          loadingProcessing: {
+            ...state.loadingProcessing,
+            [id]: true
+          }
+        }
+      : {})
+  };
+}
 
 function adjustAnimationConfigWithFilter<S extends VisState>(state: S, filterIdx: number): S {
   const filter = state.filters[filterIdx];
@@ -3782,8 +7282,8 @@ function adjustTimeFilterInterval(state, filter) {
       }
     }, TIME_INTERVALS_ORDERED.length - 1);
     // @ts-ignore
-    const hexTileInterval = TIME_INTERVALS_ORDERED[intervalIndex];
-    interval = LayerToFilterTimeInterval[hexTileInterval];
+    const layerTimeInterval = TIME_INTERVALS_ORDERED[intervalIndex];
+    interval = LayerToFilterTimeInterval[layerTimeInterval];
   }
 
   if (!interval) {
@@ -3793,14 +7293,24 @@ function adjustTimeFilterInterval(state, filter) {
   // adjust filter
   const timeFormat = getDefaultTimeFormat(interval);
   const updatedPlotType = {...filter.plotType, interval, timeFormat};
-  const newFilter = updateTimeFilterPlotType(filter, updatedPlotType, state.datasets);
-  return adjustValueToAnimationWindow(state, newFilter);
+  const plotBaseIndexByDataId = getPlotBaseIndexByDataId(state.datasets, filter, state.layers);
+  const newFilter = updateTimeFilterPlotType(
+    filter,
+    updatedPlotType,
+    state.datasets,
+    undefined,
+    plotBaseIndexByDataId
+  );
+  return adjustValueToAnimationWindow(state, newFilter, plotBaseIndexByDataId);
 }
 
 // Find dataId from a saved visState property:
 // layers, filters, interactions, layerBlending, overlayBlending, splitMaps, animationConfig, editor
 // replace it with another dataId
 function defaultReplaceParentDatasetIds(value: any, dataId: string, dataIdToReplace: string) {
+  if (value == null) {
+    return null;
+  }
   if (Array.isArray(value)) {
     // for layers, filters, call defaultReplaceParentDatasetIds on each item in array
     const replaced = value
@@ -3840,16 +7350,29 @@ function defaultReplaceParentDatasetIds(value: any, dataId: string, dataIdToRepl
 // Find datasetIds derived a saved visState Property;
 function findChildDatasetIds(value) {
   if (Array.isArray(value)) {
-    // for layers, filters, call defaultReplaceParentDatasetIds on each item in array
     const childDataIds = value.map(findChildDatasetIds).filter(d => d);
     return childDataIds.length ? childDataIds : null;
   }
 
-  // child data id usually stores in the derived dataset info
   return value?.newDataset?.info.id || null;
 }
 
 // moved unmerged layers, filters, interactions
+/**
+ * Remove the layers of a dataset being replaced, to be merged back with the new data.
+ * They come back under the same ids, so the zoom opacity controllers keep listing them:
+ * removeLayerUpdater would drop them, and nothing would add them back.
+ */
+function parkLayers(state, layers) {
+  const stateRemoved = layers.reduce(
+    (accu, layer) => removeLayerUpdater(accu, {id: layer.id}),
+    state
+  );
+  return stateRemoved.interactionConfig !== state.interactionConfig
+    ? {...stateRemoved, interactionConfig: state.interactionConfig}
+    : stateRemoved;
+}
+
 function moveValueToBeMerged(state, propValues, {prop, toMergeProp, saveUnmerged}) {
   // remove prop value from state
   // TODO: should we add remove updater to merger as well?
@@ -3858,7 +7381,7 @@ function moveValueToBeMerged(state, propValues, {prop, toMergeProp, saveUnmerged
   }
   const stateRemoved =
     prop === 'layers'
-      ? propValues.reduce((accu, propValue) => removeLayerUpdater(accu, {id: propValue.id}), state)
+      ? parkLayers(state, propValues)
       : Array.isArray(state[prop])
       ? {
           ...state,
@@ -3893,37 +7416,81 @@ function moveValueToBeMerged(state, propValues, {prop, toMergeProp, saveUnmerged
 function replaceDatasetAndDeps<T extends VisState>(
   state: T,
   dataId: string,
-  dataIdToUse: string
+  dataIdToUse: string,
+  options: {deleteOriginalDataset?: boolean} = {}
 ): T {
+  // The same id means the new table occupies the old slot, so the previous rows have to go.
+  const deleteOriginalDataset = options.deleteOriginalDataset !== false || dataId === dataIdToUse;
   return compose_<T>([
     apply_(replaceDatasetDepsInState, {dataId, dataIdToUse}),
-    apply_(removeDatasetUpdater, {dataId})
+    if_(deleteOriginalDataset, apply_(removeDatasetUpdater, {dataId}))
   ])(state);
 }
 
 export function prepareStateForDatasetReplace<T extends VisState>(
   state: T,
   dataId: string,
-  dataIdToUse: string
+  dataIdToUse: string,
+  options: {deleteOriginalDataset?: boolean} = {}
 ): T {
   const serializedState = serializeVisState(state, state.schema);
-  const nextState = replaceDatasetAndDeps(state, dataId, dataIdToUse);
+  const deleteOriginalDataset = options.deleteOriginalDataset !== false || dataId === dataIdToUse;
+  const nextState = replaceDatasetAndDeps(state, dataId, dataIdToUse, {deleteOriginalDataset});
   // make a copy of layerOrder, because layer id will be removed from it by calling removeLayerUpdater
   const preserveLayerOrder = [...state.layerOrder];
 
-  // preserve dataset order
-  nextState.preserveDatasetOrder = Object.keys(state.datasets).map(d =>
-    d === dataId ? dataIdToUse : d
-  );
+  // When the original table stays, the replacement takes its place and the original follows it.
+  nextState.preserveDatasetOrder = Object.keys(state.datasets).flatMap(d => {
+    if (d !== dataId) {
+      return [d];
+    }
+    return deleteOriginalDataset ? [dataIdToUse] : [dataIdToUse, d];
+  });
 
   // preserveLayerOrder
   if (nextState.layerToBeMerged?.length) {
-    // copy split maps to be merged, because it will be reset in remove layer
-    nextState.splitMapsToBeMerged = serializedState?.splitMaps ?? [];
+    // copy split maps to be merged, because it will be reset in remove layer.
+    // Keep the ones of a dataset replaced a moment earlier and not merged back yet:
+    // its layers are no longer in the current split maps.
+    nextState.splitMapsToBeMerged = combineSplitMapsByIndex(
+      state.splitMapsToBeMerged,
+      serializedState?.splitMaps ?? []
+    );
     nextState.layerOrder = [...preserveLayerOrder];
   }
 
   return nextState;
+}
+
+/**
+ * The order to preserve for the items that will be merged back.
+ *
+ * `ids` comes from the serialized state, so it lists everything but the items
+ * another dataset's replacement parked a moment ago: an app refreshing several
+ * datasets in a row prepares the second replacement before the first one's
+ * items have merged back. Writing `ids` as it is would drop those, and
+ * `insertItemBasedOnPreservedOrder` puts an item it cannot place at the front —
+ * so they would come back reversed. Where they belong is what the order written
+ * when they were parked already says, so that order is kept for them.
+ */
+export function preservedOrderWithParked(
+  previousOrder: string[] = [],
+  ids: string[],
+  parked: {id?: string}[]
+): string[] {
+  const parkedIds = parked
+    .map(item => item?.id)
+    .filter((id): id is string => Boolean(id) && !ids.includes(id as string));
+
+  if (!parkedIds.length) {
+    return ids;
+  }
+
+  const known = new Set([...ids, ...parkedIds]);
+  const ordered = (previousOrder || []).filter(id => known.has(id));
+  const rest = [...ids, ...parkedIds].filter(id => !ordered.includes(id));
+
+  return [...ordered, ...rest];
 }
 
 export function replaceDatasetDepsInState<T extends VisState>(
@@ -3944,12 +7511,38 @@ export function replaceDatasetDepsInState<T extends VisState>(
 
       let replacedState = accuState;
       savedProps.forEach((propValue, i) => {
+        // Camera snapshots never reference datasets, even when a dataset ID is "id".
+        if (propValue == null || props[i] === 'cameraBookmarks') {
+          return;
+        }
         const mergerOptions = {
           prop: props[i],
           toMergeProp: toMergeProps[i],
           getChildDatasetIds,
           saveUnmerged
         };
+
+        // What another dataset's replacement parked a moment ago and has not
+        // merged back yet, read before this one parks anything of its own.
+        const parkedElsewhere =
+          mergerOptions.toMergeProp !== undefined
+            ? toArray(replacedState[mergerOptions.toMergeProp] ?? [])
+            : [];
+
+        // An annotation can reference one dataset for its count and another for
+        // its elevation. Update both even if the first replacement parked it.
+        if (props[i] === 'annotations' && replaceParentDatasetIds && parkedElsewhere.length) {
+          const replacements = replaceParentDatasetIds(parkedElsewhere, dataId, dataIdToUse);
+          if (replacements?.length) {
+            const byId = new Map(replacements.map(annotation => [annotation.id, annotation]));
+            replacedState = {
+              ...replacedState,
+              annotationsToBeMerged: parkedElsewhere.map(
+                annotation => byId.get(annotation.id) ?? annotation
+              )
+            };
+          }
+        }
 
         const replacedItem =
           replaceParentDatasetIds?.(propValue, dataId, dataIdToUse) ||
@@ -3958,12 +7551,21 @@ export function replaceDatasetDepsInState<T extends VisState>(
           ? replacePropValueInState(replacedState, replacedItem, mergerOptions)
           : replacedState;
 
+        // Only when this dataset had items of its own to park. The toBeMerged list
+        // can still hold another dataset's items, replaced a moment earlier and
+        // not merged back yet; overwriting the order they were parked with would
+        // merge them back in reverse.
         if (
+          replacedItem &&
           mergerOptions.toMergeProp !== undefined &&
           replacedState[mergerOptions.toMergeProp]?.length &&
           preserveOrder
         ) {
-          replacedState[preserveOrder] = propValue.map(item => item.id);
+          replacedState[preserveOrder] = preservedOrderWithParked(
+            replacedState[preserveOrder],
+            propValue.map(item => item.id),
+            parkedElsewhere
+          );
         }
       });
 
@@ -3994,3 +7596,77 @@ function replacePropValueInState(
   }
   return nextState;
 }
+
+const DATASET_OP_ADD_OPTIONS = {
+  autoCreateLayers: true,
+  centerMap: false,
+  keepExistingConfig: true
+};
+
+function applyDerivedProtoDataset(state: VisState, proto: ProtoDataset): VisState {
+  const resultId = proto.info.id;
+  if (!resultId) {
+    return state;
+  }
+  if (state.datasets[resultId]) {
+    const nextState = updateDatasetUpdater(state, {dataId: resultId, data: proto.data});
+    const existing = nextState.datasets[resultId];
+    if (!existing) {
+      return nextState;
+    }
+    existing.metadata = {
+      ...existing.metadata,
+      ...proto.metadata
+    };
+    existing.label = proto.info.label || existing.label;
+    return nextState;
+  }
+  return updateVisDataUpdater(state, {
+    datasets: proto,
+    options: DATASET_OP_ADD_OPTIONS
+  });
+}
+
+export function runGroupByUpdater(
+  state: VisState,
+  action: VisStateActions.RunGroupByUpdaterAction
+): VisState {
+  const {state: nextState, proto} = executeGroupBy(state, action);
+  return proto ? applyDerivedProtoDataset(nextState, proto) : nextState;
+}
+
+export function runJoinUpdater(
+  state: VisState,
+  action: VisStateActions.RunJoinUpdaterAction
+): VisState {
+  const {state: nextState, proto} = executeJoin(state, action);
+  return proto ? applyDerivedProtoDataset(nextState, proto) : nextState;
+}
+
+export function runSpatialJoinUpdater(
+  state: VisState,
+  action: VisStateActions.RunSpatialJoinUpdaterAction
+): VisState {
+  const {state: nextState, proto} = executeSpatialJoin(state, action);
+  return proto ? applyDerivedProtoDataset(nextState, proto) : nextState;
+}
+
+export function runSuitabilityUpdater(
+  state: VisState,
+  action: VisStateActions.RunSuitabilityUpdaterAction
+): VisState {
+  const {state: nextState, proto} = executeSuitability(state, action);
+  return proto ? applyDerivedProtoDataset(nextState, proto) : nextState;
+}
+
+export {
+  addGroupByUpdater,
+  addJoinUpdater,
+  addSpatialJoinUpdater,
+  addSuitabilityUpdater,
+  removeDatasetOpUpdater,
+  setGroupByConfigUpdater,
+  setJoinConfigUpdater,
+  setSpatialJoinConfigUpdater,
+  setSuitabilityConfigUpdater
+};

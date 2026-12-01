@@ -2,8 +2,8 @@
 // Copyright contributors to the kepler.gl project
 
 import * as arrow from 'apache-arrow';
-import {csvParseRows} from 'd3-dsv';
-import {DATA_TYPES as AnalyzerDATA_TYPES} from 'type-analyzer';
+import {csvParseRows, tsvParseRows, dsvFormat} from 'd3-dsv';
+import {DATA_TYPES as AnalyzerDATA_TYPES, RegexList} from 'type-analyzer';
 import normalize from '@mapbox/geojson-normalize';
 import {parseSync} from '@loaders.gl/core';
 import {ArrowTable} from '@loaders.gl/schema';
@@ -20,8 +20,10 @@ import {ProcessorResult, Field} from '@kepler.gl/types';
 import {
   arrowDataTypeToAnalyzerDataType,
   arrowDataTypeToFieldType,
+  compactArrowTable,
   hasOwnProperty,
-  isPlainObject
+  isPlainObject,
+  optionalMapInfo
 } from '@kepler.gl/utils';
 import {
   analyzerTypeToFieldType,
@@ -29,16 +31,52 @@ import {
   getSampleForTypeAnalyzeArrow,
   getFieldsFromData,
   h3IsValid,
+  isCompleteWkb,
   notNullorUndefined,
+  renameDuplicateFields,
   toArray
 } from '@kepler.gl/common-utils';
 import {KeplerGlSchema, ParsedDataset, SavedMap, LoadedMap} from '@kepler.gl/schemas';
-import {Feature} from '@nebula.gl/edit-modes';
+import {Feature} from '@deck.gl-community/editable-layers';
+import {processObjectRows} from './object-rows';
 
 // if any of these value occurs in csv, parse it to null;
 // const CSV_NULLS = ['', 'null', 'NULL', 'Null', 'NaN', '/N'];
 // matches empty string
 export const CSV_NULLS = /^(null|NULL|Null|NaN|\/N||)$/;
+
+const SUPPORTED_DELIMITERS = [',', '\t', ';', '|'] as const;
+
+function getRowParser(delimiter: string): (raw: string) => string[][] {
+  if (delimiter === ',') return csvParseRows;
+  if (delimiter === '\t') return tsvParseRows;
+  return dsvFormat(delimiter).parseRows;
+}
+
+/**
+ * Detect the delimiter used in a DSV string by checking the first line.
+ * Returns the delimiter that produces the most columns (minimum 2).
+ * Falls back to comma if no delimiter produces multiple columns.
+ */
+export function detectDelimiter(rawData: string): string {
+  const newlineIdx = rawData.indexOf('\n');
+  const firstLine = newlineIdx === -1 ? rawData : rawData.slice(0, newlineIdx);
+  if (!firstLine) return ',';
+
+  let bestDelimiter = ',';
+  let bestCount = 1;
+
+  for (const delimiter of SUPPORTED_DELIMITERS) {
+    const parsed = getRowParser(delimiter)(firstLine);
+    const count = parsed[0]?.length || 0;
+    if (count > bestCount) {
+      bestCount = count;
+      bestDelimiter = delimiter;
+    }
+  }
+
+  return bestDelimiter;
+}
 
 function tryParseJsonString(str) {
   try {
@@ -51,7 +89,10 @@ function tryParseJsonString(str) {
 export const PARSE_FIELD_VALUE_FROM_STRING = {
   [ALL_FIELD_TYPES.boolean]: {
     valid: (d: unknown): boolean => typeof d === 'boolean',
-    parse: (d: unknown): boolean => d === 'true' || d === 'True' || d === 'TRUE' || d === '1'
+    parse: (d: unknown): boolean => {
+      const s = String(d).toLowerCase();
+      return s === 'true' || s === 'yes' || s === '1';
+    }
   },
   [ALL_FIELD_TYPES.integer]: {
     // @ts-ignore
@@ -86,6 +127,25 @@ export const PARSE_FIELD_VALUE_FROM_STRING = {
   }
 };
 
+// Require complete decimal/scientific values so parseFloat won't accept text prefixes or hex.
+const CSV_DECIMAL = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+
+/** Inspect the existing sample only; never rescan the imported rows. */
+function hasFractionalCsvSample(sample: readonly Record<string, unknown>[], name: string): boolean {
+  let hasFraction = false;
+  for (const row of sample) {
+    const value = row[name];
+    if (!notNullorUndefined(value)) continue;
+    if (typeof value !== 'number' && (typeof value !== 'string' || !CSV_DECIMAL.test(value))) {
+      return false;
+    }
+    const number = Number(value);
+    if (!Number.isFinite(number)) return false;
+    hasFraction ||= !Number.isInteger(number);
+  }
+  return hasFraction;
+}
+
 /**
  * Process csv data, output a data object with `{fields: [], rows: []}`.
  * The data object can be wrapped in a `dataset` and pass to [`addDataToMap`](../actions/actions.md#adddatatomap)
@@ -116,11 +176,11 @@ export function processCsvData(rawData: unknown[][] | string, header?: string[])
   let headerRow: string[] | undefined;
 
   if (typeof rawData === 'string') {
-    const parsedRows: string[][] = csvParseRows(rawData);
+    const delimiter = detectDelimiter(rawData);
+    const parsedRows: string[][] = getRowParser(delimiter)(rawData);
 
     if (!Array.isArray(parsedRows) || parsedRows.length < 2) {
-      // looks like an empty file, throw error to be catch
-      throw new Error('process Csv Data Failed: CSV is empty');
+      throw new Error('processCsvData Failed: delimited text is empty or has no data rows');
     }
     headerRow = parsedRows[0];
     rows = parsedRows.slice(1);
@@ -141,17 +201,49 @@ export function processCsvData(rawData: unknown[][] | string, header?: string[])
     throw new Error('invalid input passed to processCsvData');
   }
 
-  // here we assume the csv file that people uploaded will have first row
-  // as name of the column
+  return processRowsWithHeader(rows, headerRow, true);
+}
 
+function processRowsWithHeader(
+  rows: unknown[][],
+  headerRow: string[],
+  isCsv: boolean
+): ProcessorResult {
+  // Sampling uses names as object keys, so make them unique before inferring types.
+  headerRow = renameDuplicateFields(headerRow).fieldByIndex;
   cleanUpFalsyCsvValue(rows);
   // No need to run type detection on every data point
   // here we get a list of none null values to run analyze on
   const sample = getSampleForTypeAnalyze({fields: headerRow, rows});
   const fields = getFieldsFromData(sample, headerRow);
+  if (isCsv) {
+    for (const field of fields) {
+      // The analyzer tolerates some non-date samples; keep reporting labels as text.
+      const {name, type} = field;
+      const override =
+        type === ALL_FIELD_TYPES.integer && hasFractionalCsvSample(sample, name)
+          ? ALL_FIELD_TYPES.real
+          : type === ALL_FIELD_TYPES.date && sample.some(row => isNonDateCsvSample(row[name]))
+          ? ALL_FIELD_TYPES.string
+          : undefined;
+      if (override) {
+        field.type = override;
+        field.analyzerType =
+          override === ALL_FIELD_TYPES.real ? AnalyzerDATA_TYPES.FLOAT : AnalyzerDATA_TYPES.STRING;
+        field.format = '';
+      }
+    }
+  }
   const parsedRows = parseRowsByFields(rows, fields);
 
   return {fields, rows: parsedRows};
+}
+
+function isNonDateCsvSample(value: unknown): boolean {
+  if (!notNullorUndefined(value) || value === '' || value === 'NULL' || value === '\\N') {
+    return false;
+  }
+  return typeof value !== 'string' || !RegexList.isDate.test(value);
 }
 
 /**
@@ -252,24 +344,7 @@ export function parseCsvRowsByFieldType(
  * }));
  */
 export function processRowObject(rawData: unknown[]): ProcessorResult {
-  if (!Array.isArray(rawData)) {
-    return null;
-  } else if (!rawData.length) {
-    // data is empty
-    return {
-      fields: [],
-      rows: []
-    };
-  }
-
-  const firstRow = rawData[0] as Record<string, unknown>;
-  const keys = Object.keys(firstRow); // [lat, lng, value]
-  const rows = rawData.map(d => keys.map(key => (d as Record<string, unknown>)[key])); // [[31.27, 127.56, 3]]
-
-  // row object can still contain values like `Null` or `N/A`
-  cleanUpFalsyCsvValue(rows);
-
-  return processCsvData(rows, keys);
+  return processObjectRows(rawData, (rows, keys) => processRowsWithHeader(rows, keys, false));
 }
 
 /**
@@ -311,6 +386,45 @@ export function processRowObject(rawData: unknown[]): ProcessorResult {
  * }));
  */
 export function processGeojson(rawData: unknown): ProcessorResult {
+  return processObjectRows(getGeojsonRows(rawData), processNativeGeojsonRows);
+}
+
+/** @internal Converted GIS features use the original row inference. */
+export function processConvertedGeojson(rawData: unknown): ProcessorResult {
+  return processRowObject(getGeojsonRows(rawData));
+}
+
+function processNativeGeojsonRows(rows: unknown[][], keys: string[]): ProcessorResult {
+  // Look beyond the inference sample so a late padded identifier survives parsing.
+  const literalText = /^(?:[+-]?0\d+|null|NULL|Null|NaN|\/N)$/;
+  const columns = new Map<number, 'text' | 'wkb'>();
+  for (const row of rows) {
+    for (let i = 0; i < row.length; i++) {
+      const value = row[i];
+      if (value === '') {
+        row[i] = null;
+      } else if (
+        typeof value === 'string' &&
+        columns.get(i) !== 'text' &&
+        literalText.test(value)
+      ) {
+        columns.set(i, isCompleteWkb(value) ? 'wkb' : 'text');
+      }
+    }
+  }
+
+  const fields = getFieldsFromData(getSampleForTypeAnalyze({fields: keys, rows}), keys);
+  for (const [i, literalType] of columns) {
+    const field = fields[i];
+    if (literalType === 'wkb' && field.type === ALL_FIELD_TYPES.geojson) continue;
+    field.type = ALL_FIELD_TYPES.string;
+    field.analyzerType = AnalyzerDATA_TYPES.STRING;
+    field.format = '';
+  }
+  return {fields, rows: parseRowsByFields(rows, fields)};
+}
+
+function getGeojsonRows(rawData: unknown) {
   const normalizedGeojson = normalize(rawData);
 
   if (!normalizedGeojson || !Array.isArray(normalizedGeojson.features)) {
@@ -323,12 +437,16 @@ export function processGeojson(rawData: unknown): ProcessorResult {
   const allDataRows: Array<{_geojson: Feature} & keyof Feature> = [];
   for (let i = 0; i < normalizedGeojson.features.length; i++) {
     const f = normalizedGeojson.features[i];
-    if (f.geometry) {
-      allDataRows.push({
-        // add feature to _geojson field
+    // RFC 7946 allows unlocated Features; their attributes still form a dataset row.
+    if (f.geometry || (f.type === 'Feature' && f.geometry === null)) {
+      const row = {
+        // Reserve the first field for geometry to preserve existing field indices.
         _geojson: f,
         ...(f.properties || {})
-      });
+      };
+      // A property with the reserved name must not replace the feature.
+      row._geojson = f;
+      allDataRows.push(row);
     }
   }
   // get all the field
@@ -353,7 +471,7 @@ export function processGeojson(rawData: unknown): ProcessorResult {
     });
   });
 
-  return processRowObject(allDataRows);
+  return allDataRows;
 }
 
 /**
@@ -369,8 +487,24 @@ export function processGeojson(rawData: unknown): ProcessorResult {
  *
  * dispatch(addDataToMap(processKeplerglJSON(keplerGlJson)));
  */
+function savedMapDisplayInfo(info: unknown): {title?: string; description?: string} {
+  const saved =
+    info && typeof info === 'object'
+      ? optionalMapInfo(info as {title?: unknown; description?: unknown})
+      : undefined;
+  // Both keys are always present: setMapInfo merges, so omitting one would keep
+  // the previously loaded map's value instead of clearing it.
+  return {title: saved?.title, description: saved?.description};
+}
+
 export function processKeplerglJSON(rawData: SavedMap, schema = KeplerGlSchema): LoadedMap | null {
-  return rawData ? schema.load(rawData.datasets, rawData.config) : null;
+  if (!rawData) {
+    return null;
+  }
+  return {
+    ...schema.load(rawData.datasets, rawData.config),
+    info: savedMapDisplayInfo(rawData.info)
+  };
 }
 
 /**
@@ -394,10 +528,27 @@ export function processKeplerglDataset(
 }
 
 /**
- * Parse arrow table and return a dataset
+ * Process a loaders.gl [`ArrowTable`](https://loaders.gl/docs/specifications/category-table) (`{shape: 'arrow-table', data}`)
+ * and return a data object that can be passed to [`addDataToMap`](../actions/actions.md#adddatatomap).
+ * Load arrow files with `GeoArrowLoader` and `{arrow: {shape: 'arrow-table'}}`.
  *
  * @param arrowTable ArrowTable to parse, see loaders.gl/schema
  * @returns dataset containing `fields` and `rows` or null
+ * @public
+ * @example
+ * import {addDataToMap} from '@kepler.gl/actions';
+ * import {processArrowTable} from '@kepler.gl/processors';
+ * import {load} from '@loaders.gl/core';
+ * import {GeoArrowLoader} from '@loaders.gl/arrow';
+ *
+ * const arrowTable = await load(url, GeoArrowLoader, {arrow: {shape: 'arrow-table'}});
+ *
+ * dispatch(addDataToMap({
+ *   datasets: {
+ *     info: {id: 'arrow_dataset', label: 'My Arrow'},
+ *     data: processArrowTable(arrowTable)
+ *   }
+ * }));
  */
 export function processArrowTable(arrowTable: ArrowTable): ProcessorResult | null {
   // @ts-ignore - Unknown data type causing build failures
@@ -525,17 +676,75 @@ export function arrowSchemaToFields(
   });
 }
 
+const CAST_BIGINTS = false;
+
+/**
+ * Cast 64-bit integer Arrow columns (Int64, Uint64) to Float64 to avoid BigInt values
+ * that are incompatible with d3 scales, sorting, and other numeric operations.
+ * Mirrors the DuckDB approach of casting BIGINT/UBIGINT to DOUBLE.
+ *
+ * Left off so Uint64 values are not rounded through Float64. Samples are
+ * stringified for type-analyzer instead.
+ */
+function castBigIntColumnsToFloat64(arrowTable: arrow.Table): arrow.Table {
+  if (!CAST_BIGINTS) {
+    return arrowTable;
+  }
+
+  const needsCast = arrowTable.schema.fields.some(
+    f => arrow.DataType.isInt(f.type) && f.type.bitWidth === 64
+  );
+  if (!needsCast) {
+    return arrowTable;
+  }
+
+  const newColumns: Record<string, arrow.Vector> = {};
+  for (let i = 0; i < arrowTable.numCols; i++) {
+    const field = arrowTable.schema.fields[i];
+    const col = arrowTable.getChildAt(i);
+    if (!col) continue;
+    if (arrow.DataType.isInt(field.type) && field.type.bitWidth === 64) {
+      const float64Array = new Float64Array(col.length);
+      for (let j = 0; j < col.length; j++) {
+        const val = col.get(j);
+        float64Array[j] = val === null ? NaN : Number(val);
+      }
+      newColumns[field.name] = arrow.makeVector(float64Array);
+    } else {
+      newColumns[field.name] = col;
+    }
+  }
+  return new arrow.Table(newColumns);
+}
+
+export type ProcessArrowBatchesOptions = {
+  /**
+   * When false, skip compactArrowTable. Progressive Arrow loading uses this so
+   * each incoming batch does not copy the accumulated table. Defaults to true.
+   * The final processFileContent call leaves this unset so the completed table
+   * is compacted once.
+   */
+  compact?: boolean;
+};
+
 /**
  * Parse arrow batches returned from parseInBatches()
  *
- * @param arrowTable the arrow table to parse
+ * @param arrowBatches the arrow record batches to parse
+ * @param options optional processing flags
  * @returns dataset containing `fields` and `rows` or null
  */
-export function processArrowBatches(arrowBatches: arrow.RecordBatch[]): ProcessorResult | null {
+export function processArrowBatches(
+  arrowBatches: arrow.RecordBatch[],
+  options?: ProcessArrowBatchesOptions
+): ProcessorResult | null {
   if (arrowBatches.length === 0) {
     return null;
   }
-  const arrowTable = new arrow.Table(arrowBatches);
+  const arrowTable =
+    options?.compact === false
+      ? castBigIntColumnsToFloat64(new arrow.Table(arrowBatches))
+      : compactArrowTable(castBigIntColumnsToFloat64(new arrow.Table(arrowBatches)));
   const fields = arrowSchemaToFields(arrowTable);
 
   const cols = [...Array(arrowTable.numCols).keys()].map(i => arrowTable.getChildAt(i));

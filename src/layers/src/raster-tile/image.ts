@@ -7,9 +7,9 @@
 
 import {load, FetchError} from '@loaders.gl/core';
 import {QuantizedMeshLoader} from '@loaders.gl/terrain';
-import memoize from 'lodash/memoize';
+import memoize from 'es-toolkit/compat/memoize';
 
-import {sleep} from '@kepler.gl/common-utils';
+import {sleep, withPublicTitilerCorsCacheKey} from '@kepler.gl/common-utils';
 import {getLoaderOptions} from '@kepler.gl/constants';
 import {getApplicationConfig} from '@kepler.gl/utils';
 
@@ -198,7 +198,9 @@ export async function getAssetRequest({
   const requestParams = params ?? new URLSearchParams();
   const requestOptions = options;
 
-  const assetUrl = requestParams ? `${requestUrl}?${requestParams.toString()}` : requestUrl;
+  const assetUrl = withPublicTitilerCorsCacheKey(
+    requestParams ? `${requestUrl}?${requestParams.toString()}` : requestUrl
+  );
   return {
     url: assetUrl,
     rasterServerUrl,
@@ -368,9 +370,10 @@ async function loadSingleAssetSTAC(request: AssetRequestData): Promise<ImageData
   const imageBands = await loadNpyArray(request, true);
 
   if (!imageBands) {
-    return {
-      imageBands
-    };
+    // loadNpyArray returns null when the request was aborted or the server
+    // returned no usable data. Propagate null imageBands so the caller
+    // (getTileData) can detect the empty result and avoid caching it as valid.
+    return {imageBands: null};
   }
 
   const imageMask = (request.useMask && imageBands.pop()) || null;
@@ -388,7 +391,12 @@ async function loadMultiAssetSTAC(requests: AssetRequestData[]): Promise<ImageDa
   const results = await Promise.all(requests.map(request => loadNpyArray(request, true)));
   // The first request includes a mask
   const imageMask = results[0]?.pop() || null;
-  const imageBands = results.flat().filter(band => band !== null) as ImageData['imageBands'];
+  // Every requested asset is required. Keep the failed-load sentinel so getTileData
+  // cannot cache a partial tile with shifted channels or a missing validity mask.
+  if (results.some(bands => !bands?.length)) {
+    return {imageBands: null};
+  }
+  const imageBands = results.flat() as ImageData['imageBands'];
   return {imageBands, imageMask};
 }
 

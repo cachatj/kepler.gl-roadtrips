@@ -21,8 +21,12 @@ import {
   VertDots,
   WarningSign,
   Reset,
-  ZoomIn
+  ZoomIn,
+  CodeAlt,
+  Overflow
 } from '../../common/icons';
+import Portaled from '../../common/portaled';
+import {ContextMenuAction, ContextMenuList} from '../../common/context-menu';
 
 import {InlineInput, StyledPanelHeader} from '../../common/styled-components';
 import {FormattedMessage} from '@kepler.gl/localization';
@@ -50,6 +54,7 @@ export type LayerTitleSectionProps = {
 export type LayerPanelHeaderProps = {
   layerId: string;
   isVisible: boolean;
+  hiddenByGroup?: boolean;
   isValid: boolean;
   onToggleVisibility: MouseEventHandler;
   onUpdateLayerLabel: ChangeEventHandler;
@@ -58,13 +63,16 @@ export type LayerPanelHeaderProps = {
   onZoomToLayer: MouseEventHandler;
   onDuplicateLayer: MouseEventHandler;
   onResetIsValid: MouseEventHandler;
+  onToggleJsonEditor?: MouseEventHandler;
   isConfigActive: boolean;
+  isJsonEditorActive?: boolean;
+  showJsonEditor?: boolean;
   showRemoveLayer?: boolean;
   label?: string;
   layerType?: string | null;
   allowDuplicate?: boolean;
   isDragNDropEnabled?: boolean;
-  warning?: boolean;
+  warning?: React.ReactNode;
   labelRCGColorValues?: RGBColor | null;
   actionIcons?: {
     remove: ComponentType<Partial<BaseProps>>;
@@ -75,6 +83,8 @@ export type LayerPanelHeaderProps = {
     resetIsValid: ComponentType<Partial<BaseProps>>;
     duplicate: ComponentType<Partial<BaseProps>>;
     crosshairs: ComponentType<Partial<BaseProps>>;
+    json?: ComponentType<Partial<BaseProps>>;
+    more?: ComponentType<Partial<BaseProps>>;
   };
   listeners?: React.ElementType;
 };
@@ -96,10 +106,6 @@ const StyledLayerPanelHeader = styled(StyledPanelHeader)`
   position: relative;
   align-items: stretch;
 
-  .layer__remove-layer {
-    opacity: 0;
-  }
-
   .layer__drag-handle__placeholder {
     height: 20px;
     padding: 10px;
@@ -114,10 +120,6 @@ const StyledLayerPanelHeader = styled(StyledPanelHeader)`
     .layer__drag-handle {
       opacity: 1;
     }
-
-    .layer__remove-layer {
-      opacity: 1;
-    }
   }
 `;
 
@@ -126,8 +128,8 @@ const HeaderLabelSection = styled.div`
   color: ${props => props.theme.textColor};
   flex-grow: 1;
   align-items: stretch;
-  // leave space for eye and collapse icon
-  padding-right: 50px;
+  // leave space for options, eye, and collapse icons
+  padding-right: 74px;
 `;
 
 const HeaderActionSection = styled.div.withConfig({shouldForwardProp})<HeaderActionSectionProps>`
@@ -137,34 +139,11 @@ const HeaderActionSection = styled.div.withConfig({shouldForwardProp})<HeaderAct
   align-items: stretch;
   right: 10px;
   pointer-events: ${props => (props.isEditingLabel ? 'none' : 'all')};
-  &:hover {
-    .layer-panel__header__actions__hidden {
-      opacity: 1;
-      background-color: ${props => props.theme.panelBackgroundHover};
-    }
-  }
 `;
 
-type StyledPanelHeaderHiddenActionsProps = {
-  isConfigActive: LayerPanelHeaderProps['isConfigActive'];
-};
-
-// Hiden actions only show up on hover
-const StyledPanelHeaderHiddenActions = styled.div.withConfig({shouldForwardProp}).attrs({
-  className: 'layer-panel__header__actions__hidden'
-})<StyledPanelHeaderHiddenActionsProps>`
-  opacity: 0;
+const HiddenEyeTarget = styled.span`
   display: flex;
-  align-items: center;
-  background-color: ${props =>
-    props.isConfigActive ? props.theme.panelBackgroundHover : props.theme.panelBackground};
-  transition:
-    opacity 0.4s ease,
-    background-color 0.4s ease;
-
-  &:hover {
-    opacity: 1;
-  }
+  cursor: default;
 `;
 
 const StyledDragHandle = styled.div`
@@ -271,6 +250,7 @@ export function LayerPanelHeaderActionSectionFactory(
       isConfigActive,
       allowDuplicate,
       isVisible,
+      hiddenByGroup,
       isValid,
       layerId,
       onToggleVisibility,
@@ -279,43 +259,93 @@ export function LayerPanelHeaderActionSectionFactory(
       onDuplicateLayer,
       onRemoveLayer,
       onZoomToLayer,
+      onToggleJsonEditor,
+      isJsonEditorActive,
+      showJsonEditor,
       showRemoveLayer = true,
       isEditingLabel,
       actionIcons: customActionIcons
     } = props;
+    const [isOptionsOpen, setIsOptionsOpen] = useState(false);
     // Merge custom actionIcons with defaults to avoid breaking changes
     const actionIcons = {...defaultActionIcons, ...customActionIcons};
+    const selectAction =
+      (handler?: MouseEventHandler) => (event: MouseEvent<HTMLButtonElement>) => {
+        handler?.(event);
+        setIsOptionsOpen(false);
+      };
+    const optionItems: ContextMenuAction[] = [
+      {
+        className: 'layer__zoom-to-layer',
+        labelId: 'tooltip.zoomToLayer',
+        Icon: actionIcons.crosshairs,
+        iconHeight: '14px',
+        onClick: selectAction(onZoomToLayer)
+      },
+      {
+        className: 'layer__duplicate',
+        labelId: 'tooltip.duplicateLayer',
+        Icon: actionIcons.duplicate,
+        iconHeight: '14px',
+        disabled: !allowDuplicate,
+        onClick: selectAction(onDuplicateLayer)
+      }
+    ];
+    if (showJsonEditor && onToggleJsonEditor) {
+      optionItems.push({
+        className: 'layer__json-editor',
+        labelId: 'tooltip.editLayerJson',
+        Icon: actionIcons.json || CodeAlt,
+        iconHeight: '14px',
+        active: Boolean(isJsonEditorActive),
+        onClick: selectAction(onToggleJsonEditor)
+      });
+    }
+    const removeAction: ContextMenuAction | null = showRemoveLayer
+      ? {
+          className: 'layer__remove-layer',
+          labelId: 'tooltip.removeLayer',
+          Icon: actionIcons.remove,
+          iconHeight: '16px',
+          destructive: true,
+          onClick: selectAction(onRemoveLayer)
+        }
+      : null;
     return (
       <HeaderActionSection className="layer-panel__header__actions" isEditingLabel={isEditingLabel}>
-        <StyledPanelHeaderHiddenActions isConfigActive={isConfigActive}>
-          {showRemoveLayer ? (
-            <PanelHeaderAction
-              className="layer__remove-layer"
-              testId="remove-layer-action"
-              id={layerId}
-              tooltip={'tooltip.removeLayer'}
-              onClick={onRemoveLayer}
-              tooltipType="error"
-              IconComponent={actionIcons.remove}
-            />
-          ) : null}
-          <PanelHeaderAction
-            className="layer__duplicate"
-            id={layerId}
-            tooltip={'tooltip.duplicateLayer'}
-            onClick={onDuplicateLayer}
-            IconComponent={actionIcons.duplicate}
-            disabled={!allowDuplicate}
+        <PanelHeaderAction
+          className="layer__options-toggle"
+          testId="layer-options-toggle"
+          id={layerId}
+          tooltip="tooltip.moreOptions"
+          onClick={event => {
+            event.stopPropagation();
+            setIsOptionsOpen(open => !open);
+          }}
+          IconComponent={actionIcons.more || Overflow}
+        />
+        <Portaled isOpened={isOptionsOpen} left={0} top={0} onClose={() => setIsOptionsOpen(false)}>
+          <ContextMenuList
+            className="layer-options-menu"
+            items={optionItems}
+            footer={removeAction}
           />
-          <PanelHeaderAction
-            className="layer__zoom-to-layer"
-            id={layerId}
-            tooltip={'tooltip.zoomToLayer'}
-            onClick={onZoomToLayer}
-            IconComponent={actionIcons.crosshairs}
-          />
-        </StyledPanelHeaderHiddenActions>
-        {isValid ? (
+        </Portaled>
+        {isValid && hiddenByGroup ? (
+          <FormattedMessage id="tooltip.layerHiddenByGroup">
+            {label => (
+              <HiddenEyeTarget title={String(label)} onClick={noOp}>
+                <PanelHeaderAction
+                  className="layer__visibility-toggle"
+                  ariaLabel={String(label)}
+                  pressed={false}
+                  disabled
+                  IconComponent={actionIcons.hidden}
+                />
+              </HiddenEyeTarget>
+            )}
+          </FormattedMessage>
+        ) : isValid ? (
           <PanelHeaderAction
             className="layer__visibility-toggle"
             id={layerId}
@@ -386,7 +416,9 @@ const defaultActionIcons = {
   ),
   duplicate: props => <Copy {...props} height="14px" />,
   resetIsValid: Reset,
-  crosshairs: props => <ZoomIn {...props} height="14px" />
+  crosshairs: props => <ZoomIn {...props} height="14px" />,
+  json: props => <CodeAlt {...props} height="14px" />,
+  more: props => <Overflow {...props} height="16px" />
 };
 
 LayerPanelHeaderFactory.deps = [LayerTitleSectionFactory, LayerPanelHeaderActionSectionFactory];
@@ -416,8 +448,8 @@ function LayerPanelHeaderFactory(
           'sort--handle': !isConfigActive
         })}
         isValid={isValid}
-        warning={warning}
-        active={isConfigActive}
+        warning={Boolean(warning)}
+        $active={isConfigActive}
         labelRCGColorValues={labelRCGColorValues}
         onClick={onToggleEnableConfig}
       >

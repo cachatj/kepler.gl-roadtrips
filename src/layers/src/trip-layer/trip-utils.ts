@@ -4,8 +4,8 @@
 import {parseGeoJsonRawFeature, getGeojsonFeatureTypes} from '../geojson-layer/geojson-utils';
 import {DataContainerInterface, getSampleContainerData, timeToUnixMilli} from '@kepler.gl/utils';
 import {containValidTime, notNullorUndefined} from '@kepler.gl/common-utils';
-import {Feature} from '@turf/helpers';
-import {GeoJsonProperties, Geometry} from 'geojson';
+import {Field} from '@kepler.gl/types';
+import type {Feature} from 'geojson';
 
 /**
  * Parse geojson from string
@@ -32,7 +32,7 @@ export function coordHasLength4(samples): boolean {
  * @param {object} field array of geojson feature objects
  * @returns whether it is trip layer animatable
  */
-export function isTripGeoJsonField(dataContainer: DataContainerInterface, field): boolean {
+export function isTripGeoJsonField(dataContainer: DataContainerInterface, field: Field): boolean {
   if (dataContainer.numRows() < 1) {
     return false;
   }
@@ -43,10 +43,10 @@ export function isTripGeoJsonField(dataContainer: DataContainerInterface, field)
       ? getSampleContainerData(dataContainer, maxCount)
       : dataContainer;
 
-  const features: Feature<Geometry, GeoJsonProperties>[] = sampleRawFeatures
+  const features = sampleRawFeatures
     .mapIndex(field.valueAccessor)
-    .map(parseGeoJsonRawFeature)
-    .filter(notNullorUndefined);
+    .map(rawFeature => parseGeoJsonRawFeature(rawFeature))
+    .filter((feature): feature is Feature => feature?.geometry != null);
   const featureTypes = getGeojsonFeatureTypes(features);
 
   // condition 1: contain line string
@@ -59,9 +59,11 @@ export function isTripGeoJsonField(dataContainer: DataContainerInterface, field)
     return false;
   }
 
-  // condition 3:the 4th coordinate of the first feature line strings is valid time
-  // @ts-expect-error
-  const tsHolder = features[0].geometry.coordinates.map(coord => coord[3]);
+  const geom = features[0].geometry;
+  if (!geom || geom.type === 'GeometryCollection' || !('coordinates' in geom)) {
+    return false;
+  }
+  const tsHolder = (geom.coordinates as number[][]).map(coord => String(coord[3]));
 
   return Boolean(containValidTime(tsHolder));
 }
@@ -71,18 +73,31 @@ export function isTripGeoJsonField(dataContainer: DataContainerInterface, field)
  * @param dataToFeature array of geojson feature objects, can be null
  * @returns
  */
-export function parseTripGeoJsonTimestamp(dataToFeature: any[]) {
-  // Analyze type based on coordinates of the 1st lineString
-  // select a sample trip to analyze time format
-  const empty = {dataToTimeStamp: [], animationDomain: null};
-  const sampleTrip = dataToFeature.find(f => f?.geometry?.coordinates?.[0]?.length > 3);
+export function parseTripGeoJsonTimestamp(dataToFeature: any[]): {
+  dataToTimeStamp: number[][];
+  animationDomain: [number, number] | null;
+} {
+  // Prefer a trip with nonzero timestamps that can identify the time format.
+  const empty: {dataToTimeStamp: number[][]; animationDomain: null} = {
+    dataToTimeStamp: [],
+    animationDomain: null
+  };
+  const trips = dataToFeature.filter(f => f?.geometry?.coordinates?.[0]?.length > 3);
+  const sampleTrip =
+    trips.find(f =>
+      f.geometry.coordinates.some(coord => notNullorUndefined(coord?.[3]) && coord[3] !== 0)
+    ) || trips.find(f => f.geometry.coordinates.some(coord => coord?.[3] === 0));
 
   // if no valid geometry
   if (!sampleTrip) {
     return empty;
   }
 
-  const analyzedType = containValidTime(sampleTrip.geometry.coordinates.map(coord => coord[3]));
+  // Infer units from nonzero timestamps; an all-zero trip is identical in either Unix unit.
+  const sampleTimes = sampleTrip.geometry.coordinates
+    .map(coord => coord?.[3])
+    .filter(time => notNullorUndefined(time) && time !== 0);
+  const analyzedType = sampleTimes.length ? containValidTime(sampleTimes) : {format: 'X'};
 
   if (!analyzedType) {
     return empty;
@@ -105,12 +120,16 @@ export function parseTripGeoJsonTimestamp(dataToFeature: any[]) {
 
 function findMinFromSorted(list: number[]) {
   // check if list is null since the default value [] will only be applied when the param is undefined
-  return list?.find(d => notNullorUndefined(d) && Number.isFinite(d)) || null;
+  return list?.find(d => notNullorUndefined(d) && Number.isFinite(d)) ?? null;
 }
 
-function findMaxFromSorted(list: number[] = []) {
+function findMaxFromSorted(list: number[] | null = []) {
+  // Default [] only applies for undefined. Invalid trips are passed as null.
+  if (!list) {
+    return null;
+  }
   let i = list.length - 1;
-  while (i > 0) {
+  while (i >= 0) {
     if (notNullorUndefined(list[i]) && Number.isFinite(list[i])) {
       return list[i];
     }

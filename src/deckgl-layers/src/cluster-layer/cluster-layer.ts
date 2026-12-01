@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright contributors to the kepler.gl project
 
+import {
+  CompositeLayer,
+  GetPickingInfoParams,
+  LayersList,
+  PickingInfo,
+  UpdateParameters
+} from '@deck.gl/core';
 import {ScatterplotLayer} from '@deck.gl/layers';
-import {_AggregationLayer as AggregationLayer} from '@deck.gl/aggregation-layers';
 
 import geoViewport from '@mapbox/geo-viewport';
 import CPUAggregator, {
@@ -11,19 +17,18 @@ import CPUAggregator, {
   DimensionType,
   getDimensionScale
 } from '../layer-utils/cpu-aggregator';
-import {getDistanceScales} from 'viewport-mercator-project';
 import {max} from 'd3-array';
 
 import {SCALE_TYPES, DEFAULT_COLOR_RANGE, LAYER_VIS_CONFIGS} from '@kepler.gl/constants';
 import ClusterBuilder, {getGeoJSON} from '../layer-utils/cluster-utils';
 import {RGBAColor} from '@kepler.gl/types';
-import {AggregationLayerProps} from '@deck.gl/aggregation-layers/aggregation-layer';
 
 const defaultRadius = LAYER_VIS_CONFIGS.clusterRadius.defaultValue;
 const defaultRadiusRange = LAYER_VIS_CONFIGS.clusterRadiusRange.defaultValue;
+const defaultMinPointCount = LAYER_VIS_CONFIGS.minClusterSize.defaultValue;
 
-const defaultGetColorValue = points => points.length;
-const defaultGetRadiusValue = cell =>
+const defaultGetColorValue = (points: Record<string, unknown>[]) => points.length;
+const defaultGetRadiusValue = (cell: {filteredPoints?: unknown[]; points: unknown[]}) =>
   cell.filteredPoints ? cell.filteredPoints.length : cell.points.length;
 
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -38,20 +43,32 @@ function processGeoJSON(this: CPUAggregator, step, props, aggregation, {viewport
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
 function getClusters(this: CPUAggregator, step, props, aggregation, {viewport}) {
   const {geoJSON, clusterBuilder} = this.state;
-  const {clusterRadius, zoom, width, height} = props;
+  const {clusterRadius, clusterRadiusInMeters, zoom, width, height, minPointCount} = props;
   const {longitude, latitude} = viewport;
 
   // zoom needs to be an integer for the different map utils. Also helps with cache key.
   const bbox = geoViewport.bounds([longitude, latitude], zoom, [width, height]);
-  const clusters = clusterBuilder.clustersAtZoom({bbox, clusterRadius, geoJSON, zoom});
+  const clusters =
+    clusterBuilder?.clustersAtZoom({
+      bbox,
+      clusterRadius,
+      clusterRadiusInMeters,
+      geoJSON,
+      zoom,
+      minPointCount
+    }) ?? [];
 
   this.setState({
     layerData: {data: clusters}
   });
 }
 
-function getSubLayerRadius(dimensionState, dimension, layerProps) {
-  return cell => {
+function getSubLayerRadius(
+  dimensionState: {scaleFunc: (v: number) => number},
+  dimension: DimensionType,
+  layerProps: Record<string, any>
+) {
+  return (cell: Record<string, unknown>): number => {
     const {getRadiusValue} = layerProps;
     const {scaleFunc} = dimensionState;
     return scaleFunc(getRadiusValue(cell));
@@ -78,8 +95,15 @@ export const clusterAggregation: AggregationType = {
     {
       key: 'clustering',
       triggers: {
+        viewport: {
+          prop: 'viewport',
+          updateTrigger: 'viewport'
+        },
         clusterRadius: {
           prop: 'clusterRadius'
+        },
+        clusterRadiusInMeters: {
+          prop: 'clusterRadiusInMeters'
         },
         zoom: {
           prop: 'zoom'
@@ -89,6 +113,9 @@ export const clusterAggregation: AggregationType = {
         },
         height: {
           prop: 'height'
+        },
+        minPointCount: {
+          prop: 'minPointCount'
         }
       },
       updater: getClusters
@@ -101,7 +128,7 @@ function getRadiusValueDomain(this: CPUAggregator, step, props, dimensionUpdater
   const {getRadiusValue} = props;
   const {layerData} = this.state;
 
-  const valueDomain = [0, max(layerData.data, getRadiusValue)];
+  const valueDomain = [0, max(layerData.data as unknown as number[], getRadiusValue)];
   this._setDimensionState(key, {valueDomain});
 }
 
@@ -145,6 +172,8 @@ const clusterLayerDimensions: [DimensionType<RGBAColor>, DimensionType<number>] 
 
 const defaultProps = {
   clusterRadius: defaultRadius,
+  clusterRadiusInMeters: false,
+  minPointCount: defaultMinPointCount,
   colorDomain: null,
   colorRange: DEFAULT_COLOR_RANGE,
   colorScaleType: SCALE_TYPES.quantize,
@@ -152,13 +181,19 @@ const defaultProps = {
   radiusRange: defaultRadiusRange,
   getPosition: {type: 'accessor', value: x => x.position},
   getColorValue: {type: 'accessor', value: defaultGetColorValue},
-  getRadiusValue: {type: 'accessor', value: defaultGetRadiusValue}
+  getRadiusValue: {type: 'accessor', value: defaultGetRadiusValue},
+  // Supplied by kepler's ClusterLayer when a point-count label is on.
+  // compare: false so a new callback identity does not recluster.
+  renderCountLabels: {type: 'function', value: null, compare: false, optional: true},
+  countLabelConfig: {type: 'object', value: null, compare: true, optional: true}
 };
 
-export default class ClusterLayer extends AggregationLayer<
-  any,
-  AggregationLayerProps<any> & {radiusScale: number}
-> {
+interface ClusterLayerState {
+  cpuAggregator: CPUAggregator;
+  aggregatorState: CPUAggregator['state'];
+}
+
+export default class ClusterLayer extends CompositeLayer {
   initializeState() {
     const cpuAggregator = new CPUAggregator({
       aggregation: clusterAggregation,
@@ -169,68 +204,90 @@ export default class ClusterLayer extends AggregationLayer<
       cpuAggregator,
       aggregatorState: cpuAggregator.state
     };
-    const attributeManager = this.getAttributeManager();
-    attributeManager.add({
-      positions: {size: 3, accessor: 'getPosition'}
-    });
   }
 
-  updateState({oldProps, props, changeFlags}) {
+  shouldUpdateState(params: UpdateParameters<this>): boolean {
+    return super.shouldUpdateState(params) || params.changeFlags.viewportChanged;
+  }
+
+  updateState({
+    oldProps,
+    props,
+    changeFlags
+  }: {
+    oldProps: Record<string, any>;
+    props: Record<string, any>;
+    changeFlags: Record<string, any>;
+  }) {
     this.setState({
-      // make a copy of the internal state of cpuAggregator for testing
-      aggregatorState: this.state.cpuAggregator.updateState(
-        {oldProps, props, changeFlags},
+      aggregatorState: (this.state as unknown as ClusterLayerState).cpuAggregator.updateState(
+        {
+          oldProps,
+          props,
+          changeFlags: {
+            ...changeFlags,
+            // Refresh the viewport query without rebuilding the GeoJSON or cluster index.
+            updateTriggersChanged: {
+              ...changeFlags.updateTriggersChanged,
+              viewport: changeFlags.viewportChanged
+            }
+          }
+        },
         {
           viewport: this.context.viewport,
-          attributes: this.getAttributes(),
+          // @ts-expect-error props passed for internal calculation
           numInstances: this.getNumInstances(props)
         }
       )
     });
   }
 
-  getPickingInfo({info}) {
-    const obj = this.state.cpuAggregator.getPickingInfo({info}, this.props);
+  getPickingInfo({info}: GetPickingInfoParams): PickingInfo {
+    const obj = (this.state as unknown as ClusterLayerState).cpuAggregator.getPickingInfo(
+      {info},
+      this.props
+    );
     if (obj?.object) {
-      // @ts-expect-error
-      const distanceScale = getDistanceScales(this.context.viewport);
-      const metersPerPixel = distanceScale.metersPerPixel[0];
+      const distanceScale = this.context.viewport.getDistanceScales();
+      const metersPerPixel = distanceScale.metersPerUnit[0] / this.context.viewport.scale;
       obj.object.scaledRadiusValue = obj.object.scaledRadiusValue * metersPerPixel;
     }
 
-    return obj;
+    return obj as PickingInfo;
   }
 
   _getSublayerUpdateTriggers() {
-    return this.state.cpuAggregator.getUpdateTriggers(this.props);
+    return (this.state as unknown as ClusterLayerState).cpuAggregator.getUpdateTriggers(this.props);
   }
 
   _getSubLayerAccessors() {
     return {
-      getRadius: this.state.cpuAggregator.getAccessor('radius', this.props),
-      getFillColor: this.state.cpuAggregator.getAccessor('fillColor', this.props)
+      getRadius: (this.state as unknown as ClusterLayerState).cpuAggregator.getAccessor(
+        'radius',
+        this.props
+      ),
+      getFillColor: (this.state as unknown as ClusterLayerState).cpuAggregator.getAccessor(
+        'fillColor',
+        this.props
+      )
     };
   }
 
   renderLayers() {
-    // for subclassing, override this method to return
-    // customized sub layer props
-    const {id, radiusScale} = this.props;
-    const {cpuAggregator} = this.state;
-
-    // base layer props
-    const {visible, opacity, pickable, autoHighlight, highlightColor} = this.props;
+    const {id, radiusScale, visible, opacity, pickable, autoHighlight, highlightColor} = this
+      .props as Record<string, any>;
+    const {cpuAggregator} = this.state as unknown as ClusterLayerState;
     const updateTriggers = this._getSublayerUpdateTriggers();
     const accessors = this._getSubLayerAccessors();
 
-    // @ts-expect-error
-    const distanceScale = getDistanceScales(this.context.viewport);
-    const metersPerPixel = distanceScale.metersPerPixel[0];
+    const distanceScale = this.context.viewport.getDistanceScales();
+    const metersPerPixel = distanceScale.metersPerUnit[0] / this.context.viewport.scale;
 
+    const clusters = cpuAggregator.state.layerData.data;
     // return props to the sublayer constructor
-    return new ScatterplotLayer({
+    const scatterplot = new ScatterplotLayer({
       id: `${id}-cluster`,
-      data: cpuAggregator.state.layerData.data,
+      data: clusters,
       radiusScale: metersPerPixel * radiusScale,
       visible,
       opacity,
@@ -243,7 +300,48 @@ export default class ClusterLayer extends AggregationLayer<
       },
       ...accessors
     });
+
+    const renderCountLabels = (
+      this.props as {
+        renderCountLabels?: (data: {position: [number, number]; count: number}[]) => LayersList;
+      }
+    ).renderCountLabels;
+    if (typeof renderCountLabels !== 'function') {
+      return scatterplot;
+    }
+    const labelData = clusterCountLabels(clusters);
+    const labels = renderCountLabels(labelData) ?? [];
+    return labels.length ? [scatterplot, ...labels] : scatterplot;
   }
+}
+
+function clusterCountLabels(
+  clusters:
+    | {points?: unknown[]; filteredPoints?: unknown[] | null; position?: number[]}[]
+    | null
+    | undefined
+): {position: [number, number]; count: number}[] {
+  if (!clusters) {
+    return [];
+  }
+  const labels: {position: [number, number]; count: number}[] = [];
+  for (const cluster of clusters) {
+    const count = cluster.filteredPoints
+      ? cluster.filteredPoints.length
+      : cluster.points?.length ?? 0;
+    const position = cluster.position;
+    if (
+      count > 0 &&
+      Array.isArray(position) &&
+      Number.isFinite(position[0]) &&
+      Number.isFinite(position[1])
+    ) {
+      // Ground position only. Extruded columns are not a cluster feature, and
+      // GeoJSON labels likewise stay at the feature base.
+      labels.push({position: [position[0], position[1]], count});
+    }
+  }
+  return labels;
 }
 
 ClusterLayer.layerName = 'ClusterLayer';

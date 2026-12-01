@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright contributors to the kepler.gl project
 
+<<<<<<< HEAD
 import { combineReducers } from 'redux';
 import { handleActions } from 'redux-actions';
 import Task, { withTask } from 'react-palm/tasks';
@@ -9,14 +10,26 @@ import { aiAssistantReducer } from '@kepler.gl/ai-assistant';
 import { EXPORT_MAP_FORMATS } from '@kepler.gl/constants';
 import { processGeojson, processRowObject, processArrowTable } from '@kepler.gl/processors';
 import keplerGlReducer, { combinedUpdaters, uiStateUpdaters } from '@kepler.gl/reducers';
+=======
+import {combineReducers} from 'redux';
+import Task, {withTask} from '@kepler.gl/tasks';
+
+import {aiAssistantReducer} from '@openassistant/kepler-assistant';
+import {EXPORT_MAP_FORMATS} from '@kepler.gl/constants';
+import {processGeojson, processRowObject, processArrowTable} from '@kepler.gl/processors';
+import keplerGlReducer, {combinedUpdaters, uiStateUpdaters} from '@kepler.gl/reducers';
+>>>>>>> v3.3.0-alpha.31
 import KeplerGlSchema from '@kepler.gl/schemas';
 import { KeplerTable } from '@kepler.gl/table';
 import { getApplicationConfig } from '@kepler.gl/utils';
 import { routingReducer, locationReducer } from '@kepler.gl/kepler-routing';
 import { collectionsReducer } from '@kepler.gl/kepler-trips';
 
-// import {getApplicationConfig, initApplicationConfig} from '@kepler.gl/utils';
-// import keplerGlDuckdbPlugin, {KeplerGlDuckDbTable, DuckDBWasmAdapter} from '@kepler.gl/duckdb';
+// DuckDB / applicationConfig defaults: see utils/runtime-config.js (applied on
+// import, and overlaid from /config.json in demo-app main.js). To enable DuckDB
+// locally, call initApplicationConfig from runtime-config or pass
+// applicationConfig via /config.json — plugins still need a source build that
+// bundles them.
 
 import {
   INIT,
@@ -28,6 +41,7 @@ import {
   loadRemoteDatasetProcessedSuccessAction
 } from '../actions';
 
+<<<<<<< HEAD
 import { CLOUD_PROVIDERS_CONFIGURATION } from '../constants/default-settings';
 import { generateHashId } from '../utils/strings';
 
@@ -50,8 +64,19 @@ initApplicationConfig({
   useArrowProgressiveLoading: false
 });
 */
+=======
+import {CLOUD_PROVIDERS_CONFIGURATION} from '../constants/default-settings';
+import {generateHashId} from '../utils/strings';
+import {getRuntimeConfig} from '../utils/runtime-config';
+>>>>>>> v3.3.0-alpha.31
 
 const { DEFAULT_MAP_CONTROLS } = uiStateUpdaters;
+
+const runtimeConfig = getRuntimeConfig();
+const runtimeMapStyle =
+  runtimeConfig.mapStyle && (runtimeConfig.mapStyle.mapStyles || runtimeConfig.mapStyle.styleType)
+    ? runtimeConfig.mapStyle
+    : null;
 
 // INITIAL_APP_STATE
 const initialAppState = {
@@ -67,23 +92,18 @@ const initialAppState = {
 };
 
 // App reducer
-export const appReducer = handleActions(
-  {
-    [INIT]: state => ({
-      ...state,
-      loaded: true
-    }),
-    [LOAD_MAP_SAMPLE_FILE]: (state, action) => ({
-      ...state,
-      sampleMaps: action.samples
-    }),
-    [SET_SAMPLE_LOADING_STATUS]: (state, action) => ({
-      ...state,
-      isMapLoading: action.isMapLoading
-    })
-  },
-  initialAppState
-);
+export const appReducer = (state = initialAppState, action) => {
+  switch (action.type) {
+    case INIT:
+      return {...state, loaded: true};
+    case LOAD_MAP_SAMPLE_FILE:
+      return {...state, sampleMaps: action.samples};
+    case SET_SAMPLE_LOADING_STATUS:
+      return {...state, isMapLoading: action.isMapLoading};
+    default:
+      return state;
+  }
+};
 
 const { DEFAULT_EXPORT_MAP } = uiStateUpdaters;
 
@@ -99,7 +119,7 @@ const demoReducer = combineReducers({
       exportMap: {
         ...DEFAULT_EXPORT_MAP,
         [EXPORT_MAP_FORMATS.HTML]: {
-          ...DEFAULT_EXPORT_MAP[[EXPORT_MAP_FORMATS.HTML]],
+          ...DEFAULT_EXPORT_MAP[EXPORT_MAP_FORMATS.HTML],
           exportMapboxAccessToken: CLOUD_PROVIDERS_CONFIGURATION.EXPORT_MAPBOX_TOKEN
         }
       },
@@ -114,14 +134,31 @@ const demoReducer = combineReducers({
               disableClose: false,
               show: true
             }
+<<<<<<< HEAD
           }
           : {})
+=======
+          : {}),
+        aiAssistant: {
+          active: false,
+          show: true
+        }
+>>>>>>> v3.3.0-alpha.31
       }
     },
     visState: {
       loaders: [], // Add additional loaders.gl loaders here
       loadOptions: {} // Add additional loaders.gl loader options here
-    }
+    },
+    // Optional custom base maps from /config.json (see docs/custom-map-styles.md option 2)
+    ...(runtimeMapStyle
+      ? {
+          mapStyle: {
+            ...(runtimeMapStyle.mapStyles ? {mapStyles: runtimeMapStyle.mapStyles} : {}),
+            ...(runtimeMapStyle.styleType ? {styleType: runtimeMapStyle.styleType} : {})
+          }
+        }
+      : {})
   }),
   app: appReducer,
   aiAssistant: aiAssistantReducer,
@@ -217,7 +254,7 @@ export const loadRemoteResourceSuccess = (state, action) => {
 const loadRemoteDatasetProcessedSuccess = (state, action) => {
   const { config, datasets, options } = action.payload;
 
-  const parsedConfig = config ? KeplerGlSchema.parseSavedConfig(config) : null;
+  const parsedConfig = config ? KeplerGlSchema.parseSavedConfig(config) : undefined;
 
   // a hack to use minZoom and maxZoom from examples
   if (parsedConfig?.mapState) {

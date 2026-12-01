@@ -2,7 +2,6 @@
 // Copyright contributors to the kepler.gl project
 
 import {OAuthApp} from '@carto/toolkit';
-import Console from 'global/console';
 import CartoIcon from './carto-icon';
 import {Provider} from '@kepler.gl/cloud-providers';
 import {createDataContainer} from '@kepler.gl/utils';
@@ -84,8 +83,8 @@ export default class CartoProvider extends Provider {
 
       const cs = await this._carto.getCustomStorage();
 
-      const {title, description} = info;
-      const name = title;
+      const {title, description} = info || {};
+      const name = (options.fileName && String(options.fileName).trim()) || title || 'Untitled Map';
 
       const thumbnailBase64 =
         mapData && thumbnail ? await this._blobToBase64(mapData.thumbnail) : null;

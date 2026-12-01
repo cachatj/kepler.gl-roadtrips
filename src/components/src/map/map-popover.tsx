@@ -12,7 +12,9 @@ import {parseGeoJsonRawFeature} from '@kepler.gl/layers';
 import {generateHashId, idToPolygonGeo} from '@kepler.gl/common-utils';
 import {LAYER_TYPES} from '@kepler.gl/constants';
 import {LayerHoverProp, getLayerHoverPropValue} from '@kepler.gl/reducers';
-import {Feature, FeatureSelectionContext} from '@kepler.gl/types';
+import {ChartConfig, Feature, FeatureSelectionContext} from '@kepler.gl/types';
+import {Datasets} from '@kepler.gl/table';
+import {sanitizeEditorFeature} from '@kepler.gl/utils';
 import {
   FloatingPortal,
   flip,
@@ -76,6 +78,19 @@ const StyledMapPopover = styled.div`
   .map-popover__layer-info > table {
     grid-template-columns: auto auto;
   }
+  .map-popover__layer-info > table.comparing,
+  .map-popover__layer-info > table.donut {
+    grid-template-columns: auto auto auto;
+  }
+
+  .map-popover__layer-info > table.donut {
+    td[colspan='2'] {
+      grid-column: span 2;
+    }
+    td[colspan='3'] {
+      grid-column: 1 / -1;
+    }
+  }
 
   tbody,
   tr {
@@ -137,11 +152,42 @@ const StyledSelectGeometry = styled.div`
 
 MapPopoverFactory.deps = [MapPopoverContentFactory];
 
+// AggregationLayer.getHoverData preserves the rendered cell outline from deck.gl.
+function getCellRing(data: LayerHoverProp['data'] | undefined): number[][] | null {
+  const ring = data && 'cellOutline' in data ? data.cellOutline : undefined;
+  if (
+    !Array.isArray(ring) ||
+    ring.length < 4 ||
+    !ring.every(point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite))
+  ) {
+    return null;
+  }
+  const [first, second] = ring;
+  const last = ring[ring.length - 1];
+  return first[0] === last[0] &&
+    first[1] === last[1] &&
+    (first[0] !== second[0] || first[1] !== second[1])
+    ? ring
+    : null;
+}
+
 export function getSelectedFeature(layerHoverProp: LayerHoverProp | null): Feature | null {
   const layer = layerHoverProp?.layer;
   let fieldIdx;
   let selectedFeature;
   switch (layer?.type) {
+    case LAYER_TYPES.grid:
+    case LAYER_TYPES.hexagon: {
+      const ring = getCellRing(layerHoverProp?.data);
+      if (ring) {
+        selectedFeature = {
+          type: 'Feature',
+          properties: {},
+          geometry: {type: 'Polygon', coordinates: [ring]}
+        };
+      }
+      break;
+    }
     case LAYER_TYPES.hexagonId:
       fieldIdx = layer.config?.columns?.hex_id?.fieldIdx;
       selectedFeature = idToPolygonGeo(
@@ -156,15 +202,16 @@ export function getSelectedFeature(layerHoverProp: LayerHoverProp | null): Featu
       );
       break;
     default:
+      selectedFeature = layerHoverProp?.selectionFeature;
       break;
   }
 
   if (selectedFeature) {
-    return {
+    return sanitizeEditorFeature({
       ...selectedFeature,
       // unique id should be assigned to features in the editor
       id: generateHashId(8)
-    };
+    });
   } else {
     return null;
   }
@@ -186,6 +233,8 @@ export type MapPopoverProps = {
     type: string;
     features: Feature[];
   };
+  charts?: ChartConfig[];
+  datasets?: Datasets;
 };
 
 type IntlProps = {
@@ -207,7 +256,9 @@ export default function MapPopoverFactory(
     onClose,
     onSetFeatures,
     setSelectedFeature,
-    featureCollection
+    featureCollection,
+    charts,
+    datasets
   }) => {
     const [horizontalPlacement, setHorizontalPlacement] = useState('start');
     const moveLeft = () => setHorizontalPlacement('end');
@@ -276,11 +327,16 @@ export default function MapPopoverFactory(
               coordinate={coordinate}
               zoom={zoom}
               layerHoverProp={layerHoverProp}
+              charts={charts}
+              datasets={datasets}
             />
           </PopoverContent>
-          {layerHoverProp?.layer?.type &&
-          SELECTABLE_LAYERS.includes(layerHoverProp?.layer?.type) &&
-          frozen ? (
+          {frozen &&
+          (layerHoverProp?.selectionFeature ||
+            (layerHoverProp?.layer?.type === LAYER_TYPES.grid ||
+            layerHoverProp?.layer?.type === LAYER_TYPES.hexagon
+              ? getCellRing(layerHoverProp.data)
+              : SELECTABLE_LAYERS.includes(layerHoverProp?.layer?.type ?? ''))) ? (
             <StyledSelectGeometry className="select-geometry" onClick={onSetSelectedFeature}>
               <CursorPoint />
               Select Geometry

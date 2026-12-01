@@ -1,16 +1,32 @@
 // SPDX-License-Identifier: MIT
 // Copyright contributors to the kepler.gl project
 
-import {COORDINATE_SYSTEM} from '@deck.gl/core';
+import {COORDINATE_SYSTEM, Layer as DeckLayer} from '@deck.gl/core';
+import type {Feature as GeoJsonFeature} from 'geojson';
 import {GeoArrowTextLayer} from '@kepler.gl/deckgl-arrow-layers';
-import {DataFilterExtension} from '@deck.gl/extensions';
+import {EnhancedMultiIconLayer, EnhancedTextBackgroundLayer} from '@kepler.gl/deckgl-layers';
+import {CollisionFilterExtension, DataFilterExtension} from '@deck.gl/extensions';
 import {TextLayer} from '@deck.gl/layers';
+import CollisionTextLayer from './collision-text-layer';
+import {
+  installCollisionFilterEffectAlignment,
+  snapCollisionModuleFade
+} from './collision-filter-effect';
 import {console as Console} from 'global/window';
 import keymirror from 'keymirror';
 import React from 'react';
 import * as arrow from 'apache-arrow';
 import DefaultLayerIcon from './default-layer-icon';
+import {
+  AGE_STYLE_LAYER_TYPES,
+  AgeStyleAccessorCache,
+  getLayerDataTime,
+  isLayerAgeStyle
+} from './layer-age-style';
 import {diffUpdateTriggers} from './layer-update';
+import {textLabelDeckLayerId} from './layer-text-label';
+import {getVisualZoom, LayerZoomState} from './layer-zoom';
+import {getEndpointBrushingTarget} from './brushing';
 import {getSatisfiedColumnMode, FindDefaultLayerPropsReturnValue} from './layer-utils';
 
 import {
@@ -40,12 +56,14 @@ import {
   hasColorMap,
   hexToRgb,
   isPlainObject,
+  normalizeLayerPropertyTransitions,
+  DEFAULT_LAYER_ANIMATABLE_PROPS,
   isDomainStops,
   updateColorRangeByMatchingPalette,
   isArrowTable
 } from '@kepler.gl/utils';
 import {generateHashId, toArray, notNullorUndefined} from '@kepler.gl/common-utils';
-import {Datasets, GpuFilter, KeplerTable} from '@kepler.gl/table';
+import {Datasets, GpuFilter, KeplerTable, copyTableAndUpdate} from '@kepler.gl/table';
 import {
   AggregatedBin,
   ColorRange,
@@ -54,10 +72,12 @@ import {
   Filter,
   GetVisChannelScaleReturnType,
   LayerVisConfigSettings,
+  LayerVisConfigTypes,
   MapState,
   AnimationConfig,
   KeplerLayer,
   LayerBaseConfig,
+  LayerAnimatableProp,
   LayerColumns,
   LayerColumn,
   ColumnPairs,
@@ -66,7 +86,6 @@ import {
   FieldPair,
   NestedPartial,
   RGBColor,
-  ValueOf,
   VisualChannel,
   VisualChannels,
   VisualChannelDomain,
@@ -79,7 +98,7 @@ import {
   getCategoricalColorScale,
   updateCustomColorRangeByColorUI
 } from '@kepler.gl/utils';
-import memoize from 'lodash/memoize';
+import memoize from 'es-toolkit/compat/memoize';
 import {
   initializeCustomPalette,
   isDomainQuantile,
@@ -115,6 +134,11 @@ export type LayerHeightConfig = {
   heightDomain: VisualChannelDomain;
   heightScale: VisualChannelScale;
 };
+export type LayerElevationOffsetConfig = {
+  elevationOffsetField: VisualChannelField;
+  elevationOffsetDomain: VisualChannelDomain;
+  elevationOffsetScale: VisualChannelScale;
+};
 export type LayerStrokeColorConfig = {
   strokeColorField: VisualChannelField;
   strokeColorDomain: VisualChannelDomain;
@@ -132,6 +156,8 @@ export type LayerRadiusConfig = {
 };
 export type LayerWeightConfig = {
   weightField: VisualChannelField;
+  weightDomain?: VisualChannelDomain;
+  weightScale?: VisualChannelScale;
 };
 
 export type VisualChannelDescription = {
@@ -158,10 +184,41 @@ const MAX_SAMPLE_SIZE = 5000;
 const defaultDomain: [number, number] = [0, 1];
 const dataFilterExtension = new DataFilterExtension({
   filterSize: MAX_GPU_FILTERS,
-  // `countItems` option. It enables the GPU to report the number of objects that pass the filter criteria via the `onFilteredItemsChange` callback.
-  // @ts-expect-error not typed
   countItems: getApplicationConfig().useOnFilteredItemsChange ?? false
 });
+
+/**
+ * CollisionFilterExtension registers CollisionFilterEffect only in
+ * initializeState. Toggling the extension onto an already-matched TextLayer
+ * skips that hook, so luma.gl never gets collision_texture and aborts the
+ * draw (all labels vanish). Re-run initializeState from updateState when the
+ * collision attribute is missing.
+ */
+class KeplerCollisionFilterExtension extends CollisionFilterExtension {
+  static extensionName = 'CollisionFilterExtension';
+
+  getShaders(this: any) {
+    const base = CollisionFilterExtension.prototype.getShaders.call(this) || {};
+    return snapCollisionModuleFade(base);
+  }
+
+  initializeState(this: any, context: any, extension: this) {
+    // Align CollisionFilterEffect to the live drawing buffer before deck.gl
+    // registers it. Video export scales the GL canvas above CSS size; without
+    // this the collision map only covers the top-left of the frame.
+    installCollisionFilterEffectAlignment(this.context?.deck || context?.deck);
+    CollisionFilterExtension.prototype.initializeState.call(this, context, extension);
+  }
+
+  updateState(this: any, _params: unknown, extension: this) {
+    const attributeManager = this.getAttributeManager();
+    if (attributeManager && !attributeManager.attributes.collisionPriorities) {
+      KeplerCollisionFilterExtension.prototype.initializeState.call(this, this.context, extension);
+    }
+  }
+}
+
+const collisionFilterExtension = new KeplerCollisionFilterExtension();
 
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
 const defaultDataAccessor = dc => d => d;
@@ -204,11 +261,18 @@ class Layer implements KeplerLayer {
   id: string;
   meta: Record<string, any>;
   visConfigSettings: {
-    [key: string]: ValueOf<LayerVisConfigSettings>;
+    [key: string]: LayerVisConfigTypes;
   };
   config: LayerBaseConfig & Partial<LayerColorConfig & LayerSizeConfig>;
   // TODO: define _oldDataUpdateTriggers
   _oldDataUpdateTriggers: any;
+
+  private ageStyleCache?: AgeStyleAccessorCache;
+  private ageStyleRowAccessor: (datum: any) => any = datum => datum;
+
+  get supportsAgeStyle(): boolean {
+    return AGE_STYLE_LAYER_TYPES.includes(this.type || '');
+  }
 
   isValid: boolean;
   errorMessage: string | null;
@@ -259,6 +323,10 @@ class Layer implements KeplerLayer {
     return this.type;
   }
 
+  get animatableProps(): readonly LayerAnimatableProp[] {
+    return DEFAULT_LAYER_ANIMATABLE_PROPS;
+  }
+
   get isAggregated() {
     return false;
   }
@@ -277,16 +345,20 @@ class Layer implements KeplerLayer {
   get optionalColumns(): string[] {
     const {supportedColumnModes} = this;
     if (supportedColumnModes) {
-      return supportedColumnModes.reduce<string[]>(
-        (acc, obj) => (obj.optionalColumns ? acc.concat(obj.optionalColumns) : acc),
-        []
-      );
+      return supportedColumnModes.reduce<string[]>((acc, obj) => {
+        const fromOptional = obj.optionalColumns || [];
+        const fromGroups = (obj.columnGroups || []).reduce<string[]>(
+          (groupAcc, group) => groupAcc.concat(group.columns || []),
+          []
+        );
+        return acc.concat(fromOptional, fromGroups);
+      }, []);
     }
     return [];
   }
 
   get noneLayerDataAffectingProps() {
-    return ['label', 'opacity', 'thickness', 'isVisible', 'hidden'];
+    return ['label', 'opacity', 'thickness', 'isVisible', 'hidden', 'tooltipFields'];
   }
 
   get visualChannels(): VisualChannels {
@@ -482,6 +554,7 @@ class Layer implements KeplerLayer {
   getDefaultLayerConfig(
     props: LayerBaseConfigPartial
   ): LayerBaseConfig & Partial<LayerColorConfig & LayerSizeConfig> {
+    const propertyTransitions = normalizeLayerPropertyTransitions(props.propertyTransitions);
     return {
       dataId: props.dataId,
       label: props.label || DEFAULT_LAYER_LABEL,
@@ -492,6 +565,11 @@ class Layer implements KeplerLayer {
       isConfigActive: props.isConfigActive ?? false,
       highlightColor: props.highlightColor || DEFAULT_HIGHLIGHT_COLOR,
       hidden: props.hidden ?? false,
+      ...(propertyTransitions !== undefined ? {propertyTransitions} : {}),
+      // Only persist an explicit choice so saved maps stay compatible until the user toggles it.
+      ...(typeof props.isIncludedInLegend === 'boolean'
+        ? {isIncludedInLegend: props.isIncludedInLegend}
+        : {}),
 
       // TODO: refactor this into separate visual Channel config
       // color by field, domain is set by filters, field, scale type
@@ -600,27 +678,27 @@ class Layer implements KeplerLayer {
   /**
    * Calculate a radius zoom multiplier to render points, so they are visible in all zoom level
    * @param {object} mapState
-   * @param {number} mapState.zoom - actual zoom
+   * @param {number} mapState.zoom - stored zoom; globe sizing uses visual zoom
    * @param {number | void} mapState.zoomOffset - zoomOffset when render in the plot container for export image
    * @returns {number}
    */
-  getZoomFactor({zoom, zoomOffset = 0}) {
-    return Math.pow(2, Math.max(14 - zoom + zoomOffset, 0));
+  getZoomFactor(mapState: LayerZoomState) {
+    return Math.pow(2, Math.max(14 - getVisualZoom(mapState) + (mapState.zoomOffset ?? 0), 0));
   }
 
   /**
    * Calculate a elevation zoom multiplier to render points, so they are visible in all zoom level
    * @param {object} mapState
-   * @param {number} mapState.zoom - actual zoom
+   * @param {number} mapState.zoom - stored zoom; globe sizing uses visual zoom
    * @param {number=} mapState.zoomOffset - zoomOffset when render in the plot container for export image
    * @returns {number}
    */
-  getElevationZoomFactor({zoom, zoomOffset = 0}: {zoom: number; zoomOffset?: number}): number {
+  getElevationZoomFactor(mapState: LayerZoomState): number {
     // enableElevationZoomFactor is used to support existing maps
     const {fixedHeight, enableElevationZoomFactor} = this.config.visConfig;
     return fixedHeight || enableElevationZoomFactor === false
       ? 1
-      : Math.pow(2, Math.max(8 - zoom + zoomOffset, 0));
+      : Math.pow(2, Math.max(8 - getVisualZoom(mapState) + (mapState.zoomOffset ?? 0), 0));
   }
 
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -653,6 +731,16 @@ class Layer implements KeplerLayer {
     return dataContainer.row(object.index);
   }
 
+  /** Return the picked feature for Select Geometry, or null when unsupported. */
+  getSelectionFeature(
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    object: any,
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    deckLayer?: DeckLayer
+  ): GeoJsonFeature | null {
+    return null;
+  }
+
   getFilteredItemCount(): number | null {
     // use first layer
     if (Object.keys(this.filteredItemCount).length) {
@@ -670,7 +758,7 @@ class Layer implements KeplerLayer {
    */
   assignConfigToLayer(
     configToCopy: LayerBaseConfig & Partial<LayerColorConfig & LayerSizeConfig>,
-    visConfigSettings: {[key: string]: ValueOf<LayerVisConfigSettings>},
+    visConfigSettings: {[key: string]: LayerVisConfigTypes},
     datasets?: Datasets,
     defaultLayerProps?: FindDefaultLayerPropsReturnValue | null
   ) {
@@ -739,7 +827,12 @@ class Layer implements KeplerLayer {
       copied.columnMode = satisfiedColumnMode?.key || copied.columnMode;
     }
 
-    this.updateLayerConfig(copied);
+    this.updateLayerConfig({
+      ...copied,
+      // Optional fields are absent from a new layer's default keys.
+      propertyTransitions: configToCopy.propertyTransitions,
+      tooltipFields: configToCopy.tooltipFields
+    });
     // validate visualChannel field type and scale types
     Object.keys(this.visualChannels).forEach(channel => {
       this.validateVisualChannel(channel);
@@ -766,6 +859,8 @@ class Layer implements KeplerLayer {
       if (
         isPlainObject(currentConfig[key]) &&
         isPlainObject(configToCopy[key]) &&
+        // Object vis settings contain runtime keys absent from their defaults.
+        this.visConfigSettings[key]?.type !== 'object' &&
         !shallowCopy.includes(key) &&
         !notToCopy.includes(key)
       ) {
@@ -783,11 +878,20 @@ class Layer implements KeplerLayer {
       }
     });
 
+    // Keep the optional setting when restoring a map or changing layer type,
+    // without registering an empty default in every layer's saved config.
+    if (
+      currentConfig === this.config.visConfig &&
+      this.supportsAgeStyle &&
+      isLayerAgeStyle(configToCopy.ageStyle)
+    ) {
+      copied['ageStyle'] = configToCopy.ageStyle;
+    }
     return copied;
   }
 
   registerVisConfig(layerVisConfigs: {
-    [key: string]: keyof LayerVisConfigSettings | ValueOf<LayerVisConfigSettings>;
+    [key: string]: keyof LayerVisConfigSettings | LayerVisConfigTypes;
   }) {
     Object.keys(layerVisConfigs).forEach(item => {
       const configItem = layerVisConfigs[item];
@@ -809,6 +913,13 @@ class Layer implements KeplerLayer {
 
   getLayerColumns(propsColumns = {}) {
     const columnValidators = this.columnValidators || {};
+    // A column can be optional in one mode and required in another (e.g. Flow Field
+    // altitude). Prefer the active mode's requiredColumns so optional does not win.
+    const activeMode = this.config?.columnMode
+      ? (this.supportedColumnModes || []).find(mode => mode.key === this.config.columnMode)
+      : null;
+    const activeRequired = new Set(activeMode?.requiredColumns || []);
+
     const required = this.requiredLayerColumns.reduce(
       (accu, key) => ({
         ...accu,
@@ -822,17 +933,19 @@ class Layer implements KeplerLayer {
       }),
       {}
     );
-    const optional = this.optionalColumns.reduce(
-      (accu, key) => ({
+    const optional = this.optionalColumns.reduce((accu, key) => {
+      if (activeRequired.has(key)) {
+        return accu;
+      }
+      return {
         ...accu,
         [key]: {
           value: propsColumns[key]?.value ?? null,
           fieldIdx: propsColumns[key]?.fieldIdx ?? -1,
           optional: true
         }
-      }),
-      {}
-    );
+      };
+    }, {});
 
     const columns = {...required, ...optional};
 
@@ -844,12 +957,24 @@ class Layer implements KeplerLayer {
       Partial<LayerColorConfig & LayerSizeConfig> = LayerBaseConfig
   >(newConfig: Partial<LayerConfig>): Layer {
     this.config = {...this.config, ...newConfig};
+    if (
+      newConfig.visConfig &&
+      'ageStyle' in newConfig.visConfig &&
+      (!this.supportsAgeStyle || !isLayerAgeStyle(newConfig.visConfig.ageStyle))
+    ) {
+      this.config.visConfig = {...this.config.visConfig};
+      delete this.config.visConfig.ageStyle;
+    }
+    if (Object.prototype.hasOwnProperty.call(newConfig, 'propertyTransitions')) {
+      const propertyTransitions = normalizeLayerPropertyTransitions(newConfig.propertyTransitions);
+      if (propertyTransitions !== undefined) this.config.propertyTransitions = propertyTransitions;
+      else delete this.config.propertyTransitions;
+    }
     return this;
   }
 
   updateLayerVisConfig(newVisConfig) {
-    this.config.visConfig = {...this.config.visConfig, ...newVisConfig};
-    return this;
+    return this.updateLayerConfig({visConfig: {...this.config.visConfig, ...newVisConfig}});
   }
 
   updateLayerColorUI(prop: string, newConfig: NestedPartial<ColorUI>): Layer {
@@ -1118,6 +1243,7 @@ class Layer implements KeplerLayer {
       const {
         field,
         fixed,
+        invert,
         scale,
         domain,
         range,
@@ -1133,6 +1259,7 @@ class Layer implements KeplerLayer {
 
         if (shouldGetScale) {
           const isFixed = fixed && this.config.visConfig[fixed];
+          const isInverted = Boolean(invert && this.config.visConfig[invert]);
 
           const scaleFunction =
             channelScaleType === CHANNEL_SCALES.color
@@ -1145,10 +1272,13 @@ class Layer implements KeplerLayer {
                   this.config[scale],
                   this.config[domain],
                   this.config.visConfig[range],
-                  isFixed
+                  isFixed,
+                  isInverted
                 );
 
           const getFieldValue = this.accessVSFieldValue(this.config[field], indexKey);
+          const resolveNullValue = () =>
+            typeof nullValue === 'function' ? nullValue(this.config) : nullValue;
 
           if (scaleFunction) {
             attributeAccessors[accessor] = scaleFunction.byZoom
@@ -1159,7 +1289,7 @@ class Layer implements KeplerLayer {
                       scaleFunc,
                       dataAccessor(dataContainer)(d),
                       this.config[field],
-                      nullValue,
+                      resolveNullValue(),
                       getFieldValue
                     );
                 })
@@ -1168,7 +1298,7 @@ class Layer implements KeplerLayer {
                     scaleFunction,
                     dataAccessor(dataContainer)(d),
                     this.config[field],
-                    nullValue,
+                    resolveNullValue(),
                     getFieldValue
                   );
 
@@ -1184,12 +1314,13 @@ class Layer implements KeplerLayer {
             typeof defaultValue === 'function' ? defaultValue(this.config) : defaultValue;
         }
 
-        if (!attributeAccessors[accessor]) {
+        if (!notNullorUndefined(attributeAccessors[accessor])) {
           Console.warn(`Failed to provide accessor function for ${accessor || channel}`);
         }
       }
     });
 
+    this.ageStyleRowAccessor = dataAccessor(dataContainer);
     return attributeAccessors;
   }
 
@@ -1197,8 +1328,22 @@ class Layer implements KeplerLayer {
     scale: string,
     domain: VisualChannelDomain | DomainQuantiles,
     range: any,
-    fixed?: boolean
+    fixed?: boolean,
+    invert?: boolean
   ): GetVisChannelScaleReturnType {
+    // Reverse the scale output so the lowest input maps to the greatest height.
+    // Fixed height uses the domain as that output, which reflects the raw values.
+    const applyInvert = scaleFunction => {
+      if (!invert || typeof scaleFunction?.range !== 'function') {
+        return scaleFunction;
+      }
+      const currentRange = scaleFunction.range();
+      if (Array.isArray(currentRange) && currentRange.length > 1) {
+        scaleFunction.range(currentRange.slice().reverse());
+      }
+      return scaleFunction;
+    };
+
     // if quantile is provided per zoom
     if (isDomainQuantile(domain) && scale === SCALE_TYPES.quantile) {
       const zSteps = domain.z;
@@ -1207,7 +1352,7 @@ class Layer implements KeplerLayer {
         const scaleDomain = getDomainStepsbyZoom(domain.quantiles, zSteps, z);
         const thresholds = getThresholdsFromQuantiles(scaleDomain, range.length);
 
-        return getScaleFunction('threshold', range, thresholds, false);
+        return applyInvert(getScaleFunction('threshold', range, thresholds, false));
       };
 
       getScale.byZoom = true;
@@ -1225,16 +1370,18 @@ class Layer implements KeplerLayer {
       const getScale = function getScaleByZoom(z) {
         const scaleDomain = getDomainStepsbyZoom(domain.stops, zSteps, z);
 
-        return getScaleFunction(scale, range, scaleDomain, fixed);
+        return applyInvert(getScaleFunction(scale, range, scaleDomain, fixed));
       };
 
       getScale.byZoom = true;
       return getScale;
     }
 
-    return SCALE_FUNC[fixed ? 'linear' : scale]()
+    const scaleFunc = SCALE_FUNC[fixed ? 'linear' : scale]()
       .domain(domain)
       .range(fixed ? domain : range);
+    (scaleFunc as {scaleType?: string}).scaleType = fixed ? 'linear' : scale;
+    return applyInvert(scaleFunc);
   }
 
   /**
@@ -1301,16 +1448,31 @@ class Layer implements KeplerLayer {
     this.meta = {...this.meta, ...meta};
   }
 
-  getDataUpdateTriggers({filteredIndex, id, dataContainer}: KeplerTable): any {
+  getDataUpdateTriggers({
+    filteredIndex,
+    filteredIndexByLayer,
+    id,
+    dataContainer,
+    dataRevision
+  }: KeplerTable): any {
     const {columns} = this.config;
+    const layerFilteredIndex = filteredIndexByLayer?.[this.id] ?? filteredIndex;
 
     return {
-      getData: {datasetId: id, dataContainer, columns, filteredIndex},
-      getMeta: {datasetId: id, dataContainer, columns},
+      getData: {
+        datasetId: id,
+        dataContainer,
+        columns,
+        filteredIndex: layerFilteredIndex,
+        dataRevision
+      },
+      getMeta: {datasetId: id, dataContainer, columns, dataRevision},
       ...(this.config.textLabel || []).reduce(
         (accu, tl, i) => ({
           ...accu,
-          [`getLabelCharacterSet-${i}`]: tl.field ? tl.field.name : null
+          [`getLabelCharacterSet-${i}`]: tl.field
+            ? {name: tl.field.name, displayFormat: tl.field.displayFormat}
+            : null
         }),
         {}
       )
@@ -1324,12 +1486,19 @@ class Layer implements KeplerLayer {
     const layerDataset = datasets[this.config.dataId];
     const {dataContainer} = layerDataset;
 
-    const getPosition = this.getPositionAccessor(dataContainer, layerDataset);
+    // Use per-layer polygon-filtered index if available
+    const layerFilteredIndex = layerDataset.filteredIndexByLayer?.[this.id];
+    const effectiveDataset =
+      layerFilteredIndex != null
+        ? copyTableAndUpdate(layerDataset, {filteredIndex: layerFilteredIndex})
+        : layerDataset;
+
+    const getPosition = this.getPositionAccessor(dataContainer, effectiveDataset);
     const dataUpdateTriggers = this.getDataUpdateTriggers(layerDataset);
     const triggerChanged = this.getChangedTriggers(dataUpdateTriggers);
 
     if (triggerChanged && (triggerChanged.getMeta || triggerChanged.getData)) {
-      this.updateLayerMeta(layerDataset, getPosition);
+      this.updateLayerMeta(effectiveDataset, getPosition);
 
       // reset filteredItemCount
       this.filteredItemCount = {};
@@ -1341,7 +1510,7 @@ class Layer implements KeplerLayer {
       // same data
       data = oldLayerData.data;
     } else {
-      data = this.calculateDataAttribute(layerDataset, getPosition);
+      data = this.calculateDataAttribute(effectiveDataset, getPosition);
     }
 
     return {data, triggerChanged};
@@ -1448,11 +1617,70 @@ class Layer implements KeplerLayer {
     this.updateLayerConfig({[visualChannel.domain]: updatedDomain});
   }
 
-  getVisualChannelUpdateTriggers(): UpdateTriggers {
+  /** Shared by feature renderers; geometry, labels and native layer opacity stay intact. */
+  getAgeStyledLayerProps(opts) {
+    const {dataset, data, filters} = opts;
+    const style = this.config.visConfig.ageStyle;
+    const field =
+      this.supportsAgeStyle && isLayerAgeStyle(style)
+        ? dataset?.fields.find(
+            candidate => candidate.type === 'timestamp' && candidate.name === style.timeField
+          )
+        : undefined;
+    const time = field ? getLayerDataTime(this.config.dataId, field.name, filters) : null;
+    if (!field || time === null || !isLayerAgeStyle(style)) {
+      this.ageStyleCache = undefined;
+      return opts;
+    }
+    const rowAccessor = this.ageStyleRowAccessor;
+    const getTimestamp = datum => field.valueAccessor(rowAccessor(datum));
+    const cache = this.ageStyleCache ?? (this.ageStyleCache = new AgeStyleAccessorCache());
+    cache.update([style, field, time, dataset.dataContainer, dataset.dataRevision, rowAccessor]);
+    const accessors = {};
+    for (const channel of Object.values(this.visualChannels)) {
+      const key = channel.accessor;
+      if (key && channel.channelScaleType === CHANNEL_SCALES.color && data[key] !== undefined) {
+        accessors[key] = cache.get(key, data[key], style, getTimestamp, time);
+      }
+    }
+    const highlight = cache.get(
+      'highlight',
+      this.config.highlightColor,
+      style,
+      getTimestamp,
+      time,
+      true
+    );
+    const hovered = this.hasHoveredObject(opts.objectHovered);
+    return {
+      ...opts,
+      data: {...data, ...accessors},
+      // Point neighbors have separate ages. Other hover overlays describe one
+      // source feature, even when their renderer synthesizes polygon geometry.
+      ageStyleHighlightColor:
+        this.type === 'point'
+          ? highlight
+          : hovered
+          ? highlight(hovered)
+          : this.config.highlightColor,
+      ageStyleTriggers: {
+        ageStyle: style,
+        ageTime: time,
+        ageField: field,
+        ageData: dataset.dataContainer,
+        ageDataRevision: dataset.dataRevision,
+        ageRow: rowAccessor
+      }
+    };
+  }
+
+  getVisualChannelUpdateTriggers(opts?: {
+    ageStyleTriggers?: Record<string, unknown>;
+  }): UpdateTriggers {
     const updateTriggers: UpdateTriggers = {};
     Object.values(this.visualChannels).forEach(visualChannel => {
       // field range scale domain
-      const {accessor, field, scale, domain, range, defaultValue, fixed} = visualChannel;
+      const {accessor, field, scale, domain, range, defaultValue, fixed, invert} = visualChannel;
 
       if (accessor) {
         updateTriggers[accessor] = {
@@ -1462,7 +1690,9 @@ class Layer implements KeplerLayer {
           [range]: this.config.visConfig[range],
           defaultValue:
             typeof defaultValue === 'function' ? defaultValue(this.config) : defaultValue,
-          ...(fixed ? {[fixed]: this.config.visConfig[fixed]} : {})
+          ...(fixed ? {[fixed]: this.config.visConfig[fixed]} : {}),
+          ...(invert ? {[invert]: this.config.visConfig[invert]} : {}),
+          ...(visualChannel.channelScaleType === CHANNEL_SCALES.color ? opts?.ageStyleTriggers : {})
         };
       }
     });
@@ -1479,7 +1709,8 @@ class Layer implements KeplerLayer {
       return defaultDomain;
     }
 
-    return dataset.getColumnLayerDomain(field, scaleType) || defaultDomain;
+    const range = this.config.visConfig[visualChannel.range];
+    return dataset.getColumnLayerDomain(field, scaleType, range) || defaultDomain;
   }
 
   hasHoveredObject(objectInfo) {
@@ -1515,7 +1746,10 @@ class Layer implements KeplerLayer {
       // brushing
       autoHighlight: !brush.enabled,
       brushingRadius: brush.config.size * 1000,
-      brushingTarget: brushingTarget || 'source',
+      brushingTarget:
+        brushingTarget === 'source_target'
+          ? getEndpointBrushingTarget(brush.config.endpoint)
+          : brushingTarget || 'source',
       brushingEnabled: brush.enabled
     };
   }
@@ -1533,13 +1767,23 @@ class Layer implements KeplerLayer {
     layerCallbacks: any;
     visible: boolean;
   }) {
+    const blendingParameters = mapState.layerParameters ?? {};
+    const enable3d = Boolean(this.config.visConfig.enable3d);
+    const is3dView = Boolean(mapState.dragRotate);
+    // Always depth-test so a flat layer cannot paint over closer extruded
+    // geometry (e.g. a ground plane covering buildings in top view). Only 3D
+    // layers / 3D view write depth, so coplanar 2D layers still stack by order.
     return {
       id: this.id,
       idx,
       coordinateSystem: COORDINATE_SYSTEM.LNGLAT,
       pickable: true,
       wrapLongitude: true,
-      parameters: {depthTest: Boolean(mapState.dragRotate || this.config.visConfig.enable3d)},
+      parameters: {
+        depthTest: true,
+        depthMask: is3dView || enable3d,
+        ...blendingParameters
+      },
       hidden: this.config.hidden,
       // visconfig
       opacity: this.config.visConfig.opacity,
@@ -1549,7 +1793,7 @@ class Layer implements KeplerLayer {
       filterRange: gpuFilter ? gpuFilter.filterRange : undefined,
       onFilteredItemsChange: gpuFilter ? layerCallbacks?.onFilteredItemsChange : undefined,
 
-      // layer should be visible and if splitMap, shown in to one of panel
+      // layer should be visible and, if splitMap, shown in one of the panels
       visible: this.config.isVisible && visible
     };
   }
@@ -1570,77 +1814,171 @@ class Layer implements KeplerLayer {
       getPixelOffset,
       backgroundProps,
       updateTriggers,
+      animationConfig,
       sharedProps
     }: {
       getPosition?: ((d: any) => number[]) | arrow.Vector;
       getFiltered?: (data: {index: number}, objectInfo: {index: number}) => number;
       getPixelOffset: (textLabel: any) => number[] | ((d: any) => number[]);
-      backgroundProps?: {background: boolean};
+      backgroundProps?: {
+        background: boolean;
+        backgroundPadding?: number[];
+        getBackgroundColor?: any;
+      };
       updateTriggers: {
         [key: string]: any;
       };
+      animationConfig?: any;
       sharedProps: any;
     },
     renderOpts
   ) {
-    const {data, mapState} = renderOpts;
+    const {data, mapState, visible: visibleInMap} = renderOpts;
     const {textLabel} = this.config;
+    // labels should be visible and, if splitMap, shown in one of the panels
+    const visible = this.config.isVisible && visibleInMap;
 
-    const TextLayerClass = isArrowTable(data.data) ? GeoArrowTextLayer : TextLayer;
+    const isArrow = isArrowTable(data.data);
+    const isGlobeMode = Boolean(mapState?.globe?.enabled);
 
     return data.textLabels.reduce((accu, d, i) => {
       if (d.getText) {
-        const background = textLabel[i].background || backgroundProps?.background;
+        const userBackground = Boolean(textLabel[i].background || backgroundProps?.background);
+        // GeoArrowTextLayer cannot draw a collision hit-area background, so GPU
+        // collision would sample the geographic anchor and cull offset labels.
+        // Leave Arrow labels unfiltered until that path exists.
+        const collisionEnabled = Boolean(textLabel[i].collisionEnabled) && !isArrow;
+        // CollisionTextLayer draws an expanded background in the collision pass so
+        // the GPU hit-test still covers the geographic anchor after pixelOffset.
+        const TextLayerClass = collisionEnabled
+          ? CollisionTextLayer
+          : isArrow
+          ? GeoArrowTextLayer
+          : TextLayer;
+        const getText = animationConfig ? f => d.getText(f, animationConfig) : d.getText;
+        const background = userBackground || collisionEnabled;
+        const angle = data.textLabelAngles?.[i];
+        // Distinct id when collision is on so deck.gl does not rematch the
+        // previous TextLayer. Matching would keep a stale collisionPriorities
+        // attribute after the extension is removed, and skip initializeState
+        // (no collision_texture) when it is added.
+        // Two labels of the same field (Point Count is the only aggregation
+        // choice) must not share an id. CollisionTextLayer appends
+        // -background and -characters, and deck.gl drops the pair when those
+        // sublayer ids collide.
+        const labelId = textLabelDeckLayerId(this.id, textLabel, i, collisionEnabled);
+        // Glyphs inherit these from the TextLayer. The background sublayer's
+        // `_subLayerProps.background.parameters` replaces that object, so the
+        // same depth settings have to be repeated there. Otherwise the box
+        // keeps deck.gl's default depth test and is discarded against extruded
+        // geometry while the text (depthTest off) still draws on top.
+        const labelDepthParameters = isGlobeMode
+          ? {
+              // Globe far-side occlusion is the depth disk (see globe-layers.ts),
+              // not GPU face culling. Labels used to force depthTest off so they
+              // always drew on top; with cull also disabled they then showed
+              // through the planet when the parent object was on the back side.
+              // Match the editor overlay: depth-test against the disk, don't write
+              // depth, and keep cull off so billboard glyph quads are not discarded.
+              depthTest: true,
+              depthMask: false,
+              cull: false,
+              // Override GlobeView's cullMode; legacy cull alone loses at draw time.
+              cullMode: 'none'
+            }
+          : {
+              // text will always show on top of all layers
+              depthTest: false
+            };
 
         accu.push(
           // @ts-expect-error
           new TextLayerClass({
             ...sharedProps,
-            id: `${this.id}-label-${textLabel[i].field?.name}`,
+            id: labelId,
             data: data.data,
-            visible: this.config.isVisible,
-            getText: d.getText,
+            visible,
+            getText,
+            ...(angle ? {getAngle: angle.getAngle} : {}),
             getPosition,
             getFiltered,
             characterSet: d.characterSet,
             getPixelOffset: getPixelOffset(textLabel[i]),
             getSize: PROJECTED_PIXEL_SIZE_MULTIPLIER,
             sizeScale: textLabel[i].size,
+            fontWeight: textLabel[i].weight ?? DEFAULT_TEXT_LABEL.weight,
             getTextAnchor: textLabel[i].anchor,
             getAlignmentBaseline: textLabel[i].alignment,
             getColor: textLabel[i].color,
             outlineWidth: textLabel[i].outlineWidth * TEXT_OUTLINE_MULTIPLIER,
             outlineColor: textLabel[i].outlineColor,
             background,
-            getBackgroundColor: textLabel[i].backgroundColor,
+            ...(backgroundProps?.backgroundPadding
+              ? {backgroundPadding: backgroundProps.backgroundPadding}
+              : null),
+            getBackgroundColor: backgroundProps?.getBackgroundColor ?? textLabel[i].backgroundColor,
             fontSettings: {
               sdf: textLabel[i].outlineWidth > 0
             },
             parameters: {
-              // text will always show on top of all layers
-              depthTest: false
+              ...labelDepthParameters,
+              ...(mapState?.layerParameters ?? {})
             },
+            ...(collisionEnabled
+              ? {
+                  extensions: [...(sharedProps?.extensions || []), collisionFilterExtension],
+                  collisionEnabled: true,
+                  collisionGroup: `${this.id}-text-label-${i}`,
+                  getCollisionPriority: 0,
+                  collisionShowBackground: userBackground
+                }
+              : {}),
 
             getFilterValue: data.getFilterValue,
             updateTriggers: {
               ...updateTriggers,
-              getText: textLabel[i].field?.name,
+              ...(textLabel[i].angleField !== undefined ? {getAngle: angle?.trigger ?? null} : {}),
+              getText: {
+                field: textLabel[i].field?.name,
+                displayFormat: textLabel[i].field?.displayFormat,
+                ...(updateTriggers.getText || {})
+              },
               getPixelOffset: {
                 ...updateTriggers.getRadius,
-                mapState,
+                ...updateTriggers.getPointRadius,
+                latitude: mapState.latitude,
+                zoom: mapState.zoom,
+                globe: isGlobeMode,
+                zoomOffset: mapState.zoomOffset,
+                scale: mapState.scale,
+                radius: this.config.visConfig.radius,
+                fixedRadius: this.meta.fixedRadius ?? this.config.visConfig.fixedRadius,
+                size: textLabel[i].size,
+                offset: textLabel[i].offset,
                 anchor: textLabel[i].anchor,
                 alignment: textLabel[i].alignment
               },
               getTextAnchor: textLabel[i].anchor,
               getAlignmentBaseline: textLabel[i].alignment,
-              getColor: textLabel[i].color
+              getColor: textLabel[i].color,
+              collisionEnabled
             },
             _subLayerProps: {
+              // Far-side labels would otherwise draw through the planet. Both the
+              // glyphs and the label background need the back-face cull shader, or
+              // a far-side label leaves an empty box.
+              ...(isGlobeMode ? {characters: {type: EnhancedMultiIconLayer}} : null),
               ...(background
                 ? {
                     background: {
+                      ...(isGlobeMode ? {type: EnhancedTextBackgroundLayer} : null),
                       parameters: {
-                        cull: false
+                        ...labelDepthParameters,
+                        // Flat mode leaves parent culling alone; the background quad
+                        // is camera-facing and must not be discarded if a parent
+                        // parameter enables cull.
+                        ...(isGlobeMode ? null : {cull: false}),
+                        ...(mapState?.layerParameters ?? {})
                       }
                     }
                   }
@@ -1676,6 +2014,10 @@ class Layer implements KeplerLayer {
 
   getLegendVisualChannels(): {[key: string]: VisualChannel} {
     return this.visualChannels;
+  }
+
+  getLegendImageUrl(): string | null {
+    return null;
   }
 }
 

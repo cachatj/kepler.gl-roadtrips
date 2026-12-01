@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: MIT
 // Copyright contributors to the kepler.gl project
 
-import {_Tile2DHeader} from '@deck.gl/geo-layers/typed';
-import {TypedArray} from '@loaders.gl/loader-utils/src/types';
-import {Texture2DProps} from '@luma.gl/webgl';
+import {_Tile2DHeader} from '@deck.gl/geo-layers';
+import type {TypedArray} from '@loaders.gl/loader-utils';
+import type {TextureProps} from '@luma.gl/core';
+
+/**
+ * Loose texture data descriptor assembled before actual luma.gl Texture creation.
+ * Intentionally broader than luma.gl's strict TextureProps (which requires width/height).
+ */
+type Texture2DProps = Partial<TextureProps> & Record<string, any>;
 
 import {KeplerTable as KeplerDataset} from '@kepler.gl/table';
 import type {ColorMap, StacTypes} from '@kepler.gl/types';
@@ -80,6 +86,9 @@ export type PresetOption = {
     assetId: string;
     bandIndex?: number;
   };
+  bandOverrides?: Record<string, string> | null;
+  /** Opt in to continuous single-band min/max stretching. */
+  useBandStatistics?: boolean;
 };
 
 export type DataSourceParams = AssetRequestInfo & {
@@ -100,7 +109,7 @@ export type CategoricalColormapOptions = {
 };
 
 export type ExtendedKeplerSTAC = {
-  rasterTileServerUrls?: [];
+  rasterTileServerUrls?: string[];
   /** Optional per-layer override for max retries when fetching raster data */
   rasterServerMaxRetries?: number;
   /** Optional per-layer override for retry delay between attempts (ms) */
@@ -157,9 +166,11 @@ export type RenderSubLayersCustomProps = ColorRescaling &
     linearRescaling: boolean;
     linearRescalingFactor: [number, number];
     nonLinearRescaling: boolean;
+    useBandStatistics?: boolean;
     minPixelValue: number;
     maxPixelValue: number;
     bandCombination: BandCombination;
+    valueThreshold?: number;
     filterEnabled: boolean;
     filterRange: [number, number];
     currentTime: number;
@@ -168,6 +179,8 @@ export type RenderSubLayersCustomProps = ColorRescaling &
     maxCategoricalBandValue?: number;
     hasCategoricalColorMap: boolean;
     hasShadowEffect?: boolean;
+    showTileBorders?: boolean;
+    showTileDebugInfo?: boolean;
   };
 
 export interface RenderSubLayersDefaultProps {

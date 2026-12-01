@@ -13,6 +13,7 @@ import {
 } from '@kepler.gl/constants';
 import {
   RGBColor,
+  ColorRange,
   Field,
   FieldPair,
   FieldDomain,
@@ -27,11 +28,13 @@ import {
 } from '@kepler.gl/types';
 
 import {getGpuFilterProps, getDatasetFieldIndexForFilter} from './gpu-filter-utils';
+import {columnContainsBigInts} from './dataset-ops/normalize-bigint-columns';
 
 import {
   getSortingFunction,
   timeToUnixMilli,
   createDataContainer,
+  ArrowDataContainer,
   DataForm,
   diffFilters,
   filterDataByFilterTypes,
@@ -39,12 +42,15 @@ import {
   getFilterFunction,
   getFilterProps,
   getFilterRecord,
+  computePolygonFilteredIndexByLayer,
+  mergePolygonLayerIndexes,
   getNumericFieldDomain,
   getTimestampFieldDomain,
   getLinearDomain,
   getLogDomain,
   getOrdinalDomain,
   getQuantileDomain,
+  getJenksDomain,
   DataContainerInterface,
   FilterChanged
 } from '@kepler.gl/utils';
@@ -103,19 +109,31 @@ export type TimeFieldFilterProps = TimeRangeFieldDomain & {
 // Unique identifier of each field
 const FID_KEY = 'name';
 
+const ROW_EDIT_NOT_IMPLEMENTED =
+  'In-place row edits (append, upsert, delete) are not implemented for this table. DuckDB tables omit row edits (no INSERT yet). Use addDataToMap with keepExistingConfig to replace the table.';
+
+function warnRowEditsUnavailable(method: string): void {
+  Console.warn(`KeplerTable.${method}: ${ROW_EDIT_NOT_IMPLEMENTED}`);
+}
+
+function readFieldValue(
+  fieldIdx: number,
+  dc: DataContainerInterface,
+  // An object with row index or a materialized row array (for materialized hover info from trip layer)
+  d: {index: number} | any[]
+) {
+  return Array.isArray(d) ? d[fieldIdx] : dc.valueAt(d.index, fieldIdx);
+}
+
 export function maybeToDate(
   isTime: boolean,
   fieldIdx: number,
   format: string,
   dc: DataContainerInterface,
-  // An object with row index or a materialized row array (for materialized hover info from trip layer)
   d: {index: number} | any[]
 ) {
-  if (isTime) {
-    return timeToUnixMilli(Array.isArray(d) ? d[fieldIdx] : dc.valueAt(d.index, fieldIdx), format);
-  }
-
-  return Array.isArray(d) ? d[fieldIdx] : dc.valueAt(d.index, fieldIdx);
+  const value = readFieldValue(fieldIdx, dc, d);
+  return isTime ? timeToUnixMilli(value, format) : value;
 }
 
 class KeplerTable<F extends Field = Field> {
@@ -129,11 +147,17 @@ class KeplerTable<F extends Field = Field> {
   fields: F[] = [];
 
   dataContainer: DataContainerInterface;
+  /**
+   * Bumped in {@link update} so layer `dataUpdateTriggers` notice in-place row
+   * snapshots (the dataContainer instance stays the same).
+   */
+  dataRevision = 0;
 
   allIndexes: number[] = [];
   filteredIndex: number[] = [];
   filteredIdxCPU?: number[];
   filteredIndexForDomain: number[] = [];
+  filteredIndexByLayer: Record<string, number[]> = {};
   fieldPairs: FieldPair[] = [];
   gpuFilter: GpuFilter;
   filterRecord?: FilterRecord;
@@ -148,6 +172,8 @@ class KeplerTable<F extends Field = Field> {
   sortOrder?: number[] | null;
 
   pinnedColumns?: string[];
+  /** Attribute-table columns omitted from data export. */
+  hiddenColumns?: string[];
   supportedFilterTypes?: string[] | null;
   disableDataOperation?: boolean;
 
@@ -206,12 +232,34 @@ class KeplerTable<F extends Field = Field> {
   }
 
   async importData({data}: {data: ProtoDataset['data']}) {
+    this.updateSchema(data);
+  }
+
+  /**
+   * Replace this table's columns and fields with new data in place.
+   *
+   * Unlike `update()` (which only refreshes the rows of the existing data
+   * container), `updateSchema` rebuilds the schema — it can add, remove, rename
+   * or re-type columns. It preserves the table identity (`id`, `label`, `color`,
+   * `metadata`, `type`, `supportedFilterTypes`, `disableDataOperation`) set in
+   * the constructor.
+   *
+   * Synchronous on purpose: reducers call it directly to commit a schema change
+   * (see `UPDATE_DATASET`), while `importData` remains the async entry point for
+   * the task-based loading pipeline.
+   *
+   * @param data - new column data + field descriptors, e.g. `{cols, fields, arrowTable}`.
+   *   When replacing columns, pass `cols` (the arrow vectors) so an
+   *   `ArrowDataContainer` is built; a rows-only payload cannot express a schema change.
+   */
+  updateSchema(data: ProtoDataset['data']): this {
     const dataContainerData = data.cols ? data.cols : data.rows;
     const inputDataFormat = data.cols ? DataForm.COLS_ARRAY : DataForm.ROWS_ARRAY;
 
     const dataContainer = createDataContainer(dataContainerData, {
       fields: data.fields,
       arrowTable: data.arrowTable,
+      geoArrowBinaryData: data.geoArrowBinaryData,
       inputDataFormat
     });
 
@@ -230,24 +278,290 @@ class KeplerTable<F extends Field = Field> {
     this.allIndexes = allIndexes;
     this.filteredIndex = allIndexes;
     this.filteredIndexForDomain = allIndexes;
+    this.filteredIndexByLayer = {};
+    this.sortColumn = undefined;
+    // Keep sorting unset on initial imports; only invalidate an existing sort state.
+    if (this.sortOrder !== undefined) {
+      this.sortOrder = null;
+    }
     this.fieldPairs = findPointFieldPairs(fields);
     // @ts-expect-error Make sure that fields satisfies F extends Field
     this.fields = fields;
     this.gpuFilter = getGpuFilterProps([], this.id, fields, undefined);
+
+    return this;
   }
 
   /**
    * update table with new data
-   * @param data - new data e.g. the arrow data with new batches loaded
+   * @param data - new data e.g. the arrow data with new batches loaded, or a full row snapshot
    */
   async update(data: ProtoDataset['data']) {
-    const dataContainerData = data.arrowTable ?? data.cols ?? data.rows;
-    this.dataContainer.update?.(dataContainerData);
+    // Arrow/DuckDB incremental loads pass `cols` (and empty `rows`). Row snapshots
+    // for remote refresh pass `rows` only. Preserve the GPU filter configuration
+    // on column updates, but invalidate cached filter results for every snapshot.
+    const isRowSnapshot = !data.cols && Array.isArray(data.rows);
+
+    if (
+      data.fields?.length &&
+      (!fieldNamesMatch(this.fields, data.fields) ||
+        (isRowSnapshot &&
+          data.fields.some(
+            (field, index) =>
+              (field.type !== undefined && field.type !== this.fields[index].type) ||
+              (field.format !== undefined &&
+                (field.format || '') !== (this.fields[index].format || ''))
+          )))
+    ) {
+      // Refresh reducers reapply filters synchronously, before importData's await
+      // settles. Drop snapshot caches before they can reuse stale row indexes.
+      this.filteredIdxCPU = undefined;
+      this.filterRecord = undefined;
+      this.filterRecordCPU = undefined;
+      this.changedFilters = undefined;
+      this.dataRevision += 1;
+      await this.importData({data});
+      return this;
+    }
+
+    // Row snapshots must not pass leftover arrowTable into RowDataContainer.
+    const dataContainerData = isRowSnapshot ? data.rows : data.arrowTable ?? data.cols ?? data.rows;
+
+    if (typeof this.dataContainer.update === 'function') {
+      this.dataContainer.update(dataContainerData, {
+        geoArrowBinaryData: data.geoArrowBinaryData
+      });
+    } else if (isRowSnapshot) {
+      this.dataContainer = createDataContainer(dataContainerData, {
+        fields: data.fields || this.fields,
+        inputDataFormat: DataForm.ROWS_ARRAY
+      });
+    }
+
+    // Column snapshots can reorder or replace rows without changing the schema,
+    // invalidating row-indexed timestamp mappings. Collect only already-cached
+    // field names so unused columns stay lazy and refresh scans stay limited.
+    const timestampFieldsToRebuild = isRowSnapshot
+      ? []
+      : this.fields
+          .filter(f => f.type === ALL_FIELD_TYPES.timestamp && f.filterProps)
+          .map(f => f.name);
+
+    if (isRowSnapshot) {
+      this.fields = this.fields.map((f, i) => {
+        const {filterProps: _filterProps, ...rest} = f;
+        return {
+          ...rest,
+          valueAccessor: getFieldValueAccessor(f, i, this.dataContainer)
+        };
+      }) as F[];
+      this.gpuFilter = getGpuFilterProps([], this.id, this.fields, undefined);
+    } else if (timestampFieldsToRebuild.length) {
+      // getColumnFilterProps returns existing filterProps without recomputing.
+      // Remove the stale cache so it reads the new snapshot, while preserving
+      // the GPU filter configuration and channels across column updates.
+      this.fields = this.fields.map(f => {
+        if (f.type !== ALL_FIELD_TYPES.timestamp || !f.filterProps) {
+          return f;
+        }
+        const {filterProps: _filterProps, ...rest} = f;
+        return rest;
+      }) as F[];
+    }
+
     this.allIndexes = this.dataContainer.getPlainIndex();
     this.filteredIndex = this.allIndexes;
     this.filteredIndexForDomain = this.allIndexes;
+    this.filteredIndexByLayer = {};
+    this.filteredIdxCPU = undefined;
+    this.filterRecord = undefined;
+    this.filterRecordCPU = undefined;
+    this.changedFilters = undefined;
+    this.sortColumn = undefined;
+    this.sortOrder = null;
+    this.dataRevision += 1;
+
+    // Rebuild after row indexes and filter results are reset: CPU/GPU consumers
+    // read mappedValue directly. Caching the new mapping here avoids rescanning
+    // timestamps on later filter interactions.
+    timestampFieldsToRebuild.forEach(name => this.getColumnFilterProps(name));
 
     return this;
+  }
+
+  /**
+   * Append column-ordered rows in place. Accessors stay bound: the container
+   * instance is not replaced. No-op when the container has no `append`.
+   * @returns false when the payload is rejected and the table is unchanged.
+   */
+  appendRows(rows: any[][]): boolean {
+    if (typeof this.dataContainer.append !== 'function') {
+      warnRowEditsUnavailable('appendRows');
+      return false;
+    }
+    if (!rows.length) {
+      return false;
+    }
+    const columnCount = this.fields.length;
+    if (!columnCount || rows.some(row => !Array.isArray(row) || row.length !== columnCount)) {
+      return false;
+    }
+
+    const start = this.dataContainer.numRows();
+    if (!this.dataContainer.append(rows)) {
+      return false;
+    }
+
+    const nextIndexes =
+      this.allIndexes.length === start
+        ? this.allIndexes.concat(rows.map((_, i) => start + i))
+        : this.dataContainer.getPlainIndex();
+    this.afterRowMutation(nextIndexes);
+    return true;
+  }
+
+  /**
+   * Replace rows that share `keyField` and append the rest. Last incoming row
+   * wins for a repeated key. No-op when the container has no `append`/`replace`.
+   * @returns false when the payload is rejected and the table is unchanged.
+   */
+  upsertRows(rows: any[][], keyField: string): boolean {
+    if (
+      typeof this.dataContainer.append !== 'function' ||
+      typeof this.dataContainer.replace !== 'function'
+    ) {
+      warnRowEditsUnavailable('upsertRows');
+      return false;
+    }
+    const keyIdx = this.fields.findIndex(field => field.name === keyField);
+    if (keyIdx < 0 || !rows.length) {
+      return false;
+    }
+    const columnCount = this.fields.length;
+    if (rows.some(row => !Array.isArray(row) || row.length !== columnCount)) {
+      return false;
+    }
+
+    // Match Arrow keys after encoding so accepted representations such as an
+    // Int64 decimal string or a Date compare equal to the stored column value.
+    const keys =
+      this.dataContainer instanceof ArrowDataContainer
+        ? this.dataContainer.getRowEditKeys(rows, keyIdx)
+        : rows.map(row => row[keyIdx]);
+    if (!keys) {
+      return false;
+    }
+
+    const start = this.dataContainer.numRows();
+    const keyToIndex = new Map<unknown, number>();
+    for (let i = 0; i < start; i++) {
+      const key = this.dataContainer.valueAt(i, keyIdx);
+      if (!keyToIndex.has(key)) {
+        keyToIndex.set(key, i);
+      }
+    }
+
+    const lastByKey = new Map<unknown, any[]>();
+    rows.forEach((row, index) => lastByKey.set(keys[index], row));
+
+    const replacements = new Map<number, any[]>();
+    const toAppend: any[][] = [];
+    for (const [key, row] of lastByKey) {
+      const existing = keyToIndex.get(key);
+      if (existing !== undefined) {
+        replacements.set(existing, row);
+      } else {
+        toAppend.push(row);
+      }
+    }
+
+    if (this.dataContainer instanceof ArrowDataContainer) {
+      if (!this.dataContainer.replaceRows(replacements, toAppend)) {
+        return false;
+      }
+    } else {
+      // Append can reject or throw. Do it before overwriting existing rows so a
+      // failed append leaves those rows and their cached state untouched.
+      if (toAppend.length && !this.dataContainer.append(toAppend)) {
+        return false;
+      }
+      for (const [index, row] of replacements) {
+        this.dataContainer.replace(index, row);
+      }
+    }
+
+    const nextIndexes =
+      toAppend.length && this.allIndexes.length === start
+        ? this.allIndexes.concat(toAppend.map((_, i) => start + i))
+        : toAppend.length
+        ? this.dataContainer.getPlainIndex()
+        : this.allIndexes;
+    this.afterRowMutation(nextIndexes);
+    return true;
+  }
+
+  /**
+   * Remove rows by index in place. No-op when the container has no `remove`.
+   * @returns false when any index is invalid and the table is unchanged.
+   */
+  removeRows(indexes: number[]): boolean {
+    if (typeof this.dataContainer.remove !== 'function') {
+      warnRowEditsUnavailable('removeRows');
+      return false;
+    }
+    if (!indexes.length) {
+      return false;
+    }
+    if (!this.dataContainer.remove(indexes)) {
+      return false;
+    }
+    this.afterRowMutation(this.dataContainer.getPlainIndex());
+    return true;
+  }
+
+  /**
+   * Indexes of rows whose `fieldName` value is in `values` (first-column-wins
+   * equality via Set). Empty when the field is missing.
+   */
+  findRowIndexesByFieldValues(fieldName: string, values: unknown[]): number[] {
+    const fieldIdx = this.fields.findIndex(field => field.name === fieldName);
+    if (fieldIdx < 0 || !values.length) {
+      return [];
+    }
+    const match = new Set(values);
+    const indexes: number[] = [];
+    const numRows = this.dataContainer.numRows();
+    for (let i = 0; i < numRows; i++) {
+      if (match.has(this.dataContainer.valueAt(i, fieldIdx))) {
+        indexes.push(i);
+      }
+    }
+    return indexes;
+  }
+
+  private afterRowMutation(allIndexes: number[]): void {
+    const fieldsToRebuild = this.fields.filter(f => f.filterProps).map(f => f.name);
+
+    // Drop cached per-row props (mappedValue is indexed by row). Same as a
+    // snapshot update(); getColumnFilterProps rebuilds after indexes are current.
+    this.fields = this.fields.map(f => {
+      const {filterProps: _filterProps, ...rest} = f;
+      return rest;
+    }) as F[];
+
+    this.allIndexes = allIndexes;
+    this.filteredIndex = allIndexes;
+    this.filteredIndexForDomain = allIndexes;
+    this.filteredIndexByLayer = {};
+    this.filteredIdxCPU = undefined;
+    this.filterRecord = undefined;
+    this.filterRecordCPU = undefined;
+    this.changedFilters = undefined;
+    this.sortColumn = undefined;
+    this.sortOrder = null;
+    this.dataRevision += 1;
+
+    fieldsToRebuild.forEach(name => this.getColumnFilterProps(name));
   }
 
   get length() {
@@ -359,6 +673,7 @@ class KeplerTable<F extends Field = Field> {
     if (!filters.length) {
       this.filteredIndex = this.allIndexes;
       this.filteredIndexForDomain = this.allIndexes;
+      this.filteredIndexByLayer = {};
       return this;
     }
 
@@ -393,6 +708,15 @@ class KeplerTable<F extends Field = Field> {
     this.filteredIndexForDomain =
       filterResult.filteredIndexForDomain || this.filteredIndexForDomain;
 
+    // Compute per-layer filtered indices for polygon filters
+    this.filteredIndexByLayer = computePolygonFilteredIndexByLayer(
+      filters,
+      layers,
+      dataId,
+      dataContainer,
+      this.filteredIndex
+    );
+
     return this;
   }
 
@@ -414,23 +738,31 @@ class KeplerTable<F extends Field = Field> {
       return this;
     }
 
+    let baseIndex: number[];
+    let indexByLayer: Record<string, number[]>;
+
     // no gpu filter
     if (!filters.find(f => f.gpu)) {
-      this.filteredIdxCPU = this.filteredIndex;
+      baseIndex = this.filteredIndex;
+      indexByLayer = this.filteredIndexByLayer;
       this.filterRecordCPU = getFilterRecord(this.id, filters, opt);
-      return this;
+    } else {
+      // make a copy for cpu filtering
+      const copied = copyTable(this);
+
+      copied.filterRecord = this.filterRecordCPU;
+      copied.filteredIndex = this.filteredIdxCPU || [];
+
+      const filtered = copied.filterTable(filters, layers, opt);
+
+      baseIndex = filtered.filteredIndex;
+      indexByLayer = filtered.filteredIndexByLayer;
+      this.filterRecordCPU = filtered.filterRecord;
     }
 
-    // make a copy for cpu filtering
-    const copied = copyTable(this);
-
-    copied.filterRecord = this.filterRecordCPU;
-    copied.filteredIndex = this.filteredIdxCPU || [];
-
-    const filtered = copied.filterTable(filters, layers, opt);
-
-    this.filteredIdxCPU = filtered.filteredIndex;
-    this.filterRecordCPU = filtered.filterRecord;
+    // Polygon filters are applied per-layer (not in filteredIndex). For export, keep rows
+    // visible on any polygon-targeted layer.
+    this.filteredIdxCPU = mergePolygonLayerIndexes(baseIndex, indexByLayer);
 
     return this;
   }
@@ -471,7 +803,11 @@ class KeplerTable<F extends Field = Field> {
   /**
    *  Get the domain of this column based on scale type
    */
-  getColumnLayerDomain(field: F, scaleType: string): number[] | string[] | [number, number] | null {
+  getColumnLayerDomain(
+    field: F,
+    scaleType: string,
+    range?: ColorRange
+  ): number[] | string[] | [number, number] | null {
     const {dataContainer, filteredIndexForDomain} = this;
 
     if (!SCALE_TYPES[scaleType]) {
@@ -493,6 +829,15 @@ class KeplerTable<F extends Field = Field> {
 
       case SCALE_TYPES.quantile:
         return getQuantileDomain(filteredIndexForDomain, indexValueAccessor, sortFunction);
+
+      case SCALE_TYPES.jenks:
+        if (!range?.colors) {
+          Console.error(
+            'the range is either missing or it does not have colors available for Jenks scale domain calculation'
+          );
+          return null;
+        }
+        return getJenksDomain(filteredIndexForDomain, indexValueAccessor, range.colors.length);
 
       case SCALE_TYPES.log:
         return getLogDomain(filteredIndexForDomain, indexValueAccessor);
@@ -539,74 +884,75 @@ export type Datasets = {
 // have to double excape
 const specialCharacterSet = `[#_&@\\.\\-\\ ]`;
 
-function foundMatchingFields(re, suffixPair, allNames, fieldName) {
-  const partnerIdx = allNames.findIndex(
-    d => d === fieldName.replace(re, match => match.replace(suffixPair[0], suffixPair[1]))
-  );
-  let altIdx = -1;
-  if (partnerIdx > -1) {
-    // if found partner, go on and look for altitude
-    ALTITUDE_FIELDS.some(alt => {
-      altIdx = allNames.findIndex(
-        d => d === fieldName.replace(re, match => match.replace(suffixPair[0], alt))
-      );
-      return altIdx > -1;
-    });
-  }
-  return {partnerIdx, altIdx};
-}
-/**
- * Find point fields pairs from fields
- *
- * @param fields
- * @returns found point fields
- */
+const pointFieldPatterns = [
+  ...TRIP_POINT_FIELDS.map(([lat, lng]) => ({
+    lat,
+    lng,
+    separated: new RegExp(`(^|${specialCharacterSet})${lat}(${specialCharacterSet}|$)`)
+  })),
+  ...TRIP_POINT_FIELDS.map(([lat, lng]) => ({
+    lat,
+    lng,
+    camelCase: lat[0].toUpperCase() + lat.slice(1)
+  }))
+];
+
+/** Find coordinate pairs and their matching altitude and numeric radius fields. */
 export function findPointFieldPairs(fields: Field[]): FieldPair[] {
-  const allNames = fields.map(f => f.name.toLowerCase());
+  const names = fields.map(field => field.name.toLowerCase());
+  const indexByName = new Map<string, number>();
+  names.forEach((name, index) => {
+    if (!indexByName.has(name)) indexByName.set(name, index);
+  });
 
-  // get list of all fields with matching suffixes
-  const acc: FieldPair[] = [];
-  return allNames.reduce((carry, fieldName, idx) => {
-    // This search for pairs will early exit if found.
-    for (const suffixPair of TRIP_POINT_FIELDS) {
-      // match first suffix
-      // (^|[#_&@\.\-\ ])lat([#_&@\.\-\ ]|$)
-      const re = new RegExp(`(^|${specialCharacterSet})${suffixPair[0]}(${specialCharacterSet}|$)`);
+  const reference = (fieldIdx: number) => ({fieldIdx, value: fields[fieldIdx].name});
+  const pairs: FieldPair[] = [];
+  const camelCasePairs: FieldPair[] = [];
 
-      if (re.test(fieldName)) {
-        const {partnerIdx, altIdx} = foundMatchingFields(re, suffixPair, allNames, fieldName);
+  names.forEach((name, idx) => {
+    for (const pattern of pointFieldPatterns) {
+      const {lat, lng} = pattern;
+      const separated = 'separated' in pattern ? pattern.separated : undefined;
+      const camelCase = 'camelCase' in pattern ? pattern.camelCase : undefined;
+      // Keep the existing delimiter matcher ahead of camelCase. Require a
+      // capitalized suffix so unrelated words ending in "lat" are not inferred.
+      const replace = separated?.test(name)
+        ? (suffix: string) => name.replace(separated, match => match.replace(lat, suffix))
+        : camelCase && fields[idx].name.endsWith(camelCase)
+        ? (suffix: string) => name.slice(0, -lat.length) + suffix
+        : null;
+      if (!replace) continue;
 
-        if (partnerIdx > -1) {
-          const trimName = fieldName.replace(re, '').trim();
+      const partnerIdx = indexByName.get(replace(lng));
+      if (partnerIdx === undefined) continue;
 
-          carry.push({
-            defaultName: trimName || 'point',
-            pair: {
-              lat: {
-                fieldIdx: idx,
-                value: fields[idx].name
-              },
-              lng: {
-                fieldIdx: partnerIdx,
-                value: fields[partnerIdx].name
-              },
-              ...(altIdx > -1
-                ? {
-                    altitude: {
-                      fieldIdx: altIdx,
-                      value: fields[altIdx].name
-                    }
-                  }
-                : {})
-            },
-            suffix: suffixPair
-          });
-          return carry;
-        }
-      }
+      const altIdx = ALTITUDE_FIELDS.map(alt => indexByName.get(replace(alt))).find(
+        index => index !== undefined
+      );
+      const radiusIdx = indexByName.get(replace('radius'));
+      const radiusType = radiusIdx === undefined ? undefined : fields[radiusIdx].type;
+      const trimName = separated ? name.replace(separated, '').trim() : replace('').trim();
+
+      // Some automatic layers use just the first one or two pairs. Keep
+      // the pairs recognized before camelCase support ahead of newly found pairs.
+      const matchedPairs = separated ? pairs : camelCasePairs;
+      matchedPairs.push({
+        defaultName: trimName || 'point',
+        pair: {
+          lat: reference(idx),
+          lng: reference(partnerIdx),
+          ...(altIdx === undefined ? {} : {altitude: reference(altIdx)}),
+          ...(radiusIdx !== undefined &&
+          (radiusType === ALL_FIELD_TYPES.integer || radiusType === ALL_FIELD_TYPES.real)
+            ? {radius: reference(radiusIdx)}
+            : {})
+        },
+        suffix: [lat, lng]
+      });
+      break;
     }
-    return carry;
-  }, acc);
+  });
+  return pairs.concat(camelCasePairs);
 }
 
 /**
@@ -674,6 +1020,30 @@ export function pinTableColumns(dataset: KeplerTable<Field>, column: string): Ke
   return copyTableAndUpdate(dataset, {pinnedColumns});
 }
 
+export function toggleHiddenTableColumn(
+  dataset: KeplerTable<Field>,
+  column: string
+): KeplerTable<Field> {
+  const field = dataset.fields.find(item => item.name === column);
+  if (!field) {
+    return dataset;
+  }
+
+  const hidden = dataset.hiddenColumns || [];
+  const hiddenColumns = hidden.includes(field.name)
+    ? hidden.filter(name => name !== field.name)
+    : hidden.concat(field.name);
+
+  return copyTableAndUpdate(dataset, {hiddenColumns});
+}
+
+export function showAllTableColumns(dataset: KeplerTable<Field>): KeplerTable<Field> {
+  if (!dataset.hiddenColumns?.length) {
+    return dataset;
+  }
+  return copyTableAndUpdate(dataset, {hiddenColumns: []});
+}
+
 export function copyTable(original: KeplerTable<Field>): KeplerTable<Field> {
   return Object.assign(Object.create(Object.getPrototypeOf(original)), original);
 }
@@ -692,20 +1062,39 @@ export function copyTableAndUpdate(
   }, copyTable(original));
 }
 
+function fieldNamesMatch(current: {name: string}[], incoming: {name: string}[]): boolean {
+  if (current.length !== incoming.length) {
+    return false;
+  }
+  return current.every((field, i) => field.name === incoming[i].name);
+}
+
+/**
+ * Arrow Int64/Uint64 columns yield JS BigInt. Detect from the column type once
+ * at bind time so other columns keep the existing accessor with no extra checks.
+ */
+function isInt64ArrowColumn(dc: DataContainerInterface, fieldIdx: number): boolean {
+  const type = (dc.getColumn?.(fieldIdx) as {type?: {bitWidth?: number; isSigned?: boolean}})?.type;
+  return type?.bitWidth === 64 && typeof type.isSigned === 'boolean';
+}
+
 export function getFieldValueAccessor<
   F extends {
     type?: Field['type'];
     format?: Field['format'];
   }
 >(f: F, i: number, dc: DataContainerInterface) {
-  return maybeToDate.bind(
-    null,
-    // is time
-    f.type === ALL_FIELD_TYPES.timestamp,
-    i,
-    f.format || '',
-    dc
-  );
+  if (f.type === ALL_FIELD_TYPES.timestamp) {
+    const format = f.format || '';
+    return (d: {index: number} | any[]) => timeToUnixMilli(readFieldValue(i, dc, d), format);
+  }
+  if (columnContainsBigInts(f) || isInt64ArrowColumn(dc, i)) {
+    return (d: {index: number} | any[]) => {
+      const value = readFieldValue(i, dc, d);
+      return value == null ? value : Number(value);
+    };
+  }
+  return readFieldValue.bind(null, i, dc);
 }
 
 export default KeplerTable;

@@ -28,7 +28,7 @@ export type DuckDBColumnDesc = {name: string; type: string};
  * @returns An array of column names and DuckDB types.
  */
 export async function getDuckDBColumnTypes(
-  connection: DatabaseConnection,
+  connection: Pick<DatabaseConnection, 'query'>,
   tableName: string
 ): Promise<DuckDBColumnDesc[]> {
   const quotedTableName = quoteTableName(tableName);
@@ -36,9 +36,7 @@ export async function getDuckDBColumnTypes(
   try {
     // PRAGMA table_info is less likely to bind/execute view SQL than DESCRIBE,
     // so it avoids triggering remote access (e.g., S3) for view-backed schemas.
-    const resInfo = await connection.query(
-      `PRAGMA table_info(${quotedTableName})`
-    );
+    const resInfo = await connection.query(`PRAGMA table_info(${quotedTableName})`);
     const numRows = resInfo.numRows;
     const columnNames = resInfo.getChild('name');
     const columnTypes = resInfo.getChild('type');
@@ -115,7 +113,7 @@ export function quoteTableName(tableName: string): string {
  * @param columnName The column name to quote.
  * @returns The column name, properly quoted.
  */
-function quoteColumnName(columnName: string): string {
+export function quoteColumnName(columnName: string): string {
   return `"${columnName.replace(/"/g, '""')}"`;
 }
 
@@ -187,7 +185,13 @@ export const restoreArrowTable = (
     creaOpts[field.name] = columns[index];
   });
 
-  return arrowSchema ? new arrow.Table(arrowSchema, creaOpts) : new arrow.Table(creaOpts);
+  const ordered = new arrow.Table(creaOpts).select(fields.map(field => field.name));
+  return arrowSchema
+    ? new arrow.Table(
+        arrowSchema,
+        ordered.batches.map(batch => new arrow.RecordBatch(arrowSchema, batch.data))
+      )
+    : ordered;
 };
 
 /**
@@ -471,7 +475,7 @@ export function removeSQLComments(sql: string): string {
  */
 export const dropTableIfExists = async (connection: DatabaseConnection, tableName: string) => {
   try {
-    await connection.query(`DROP TABLE IF EXISTS "${tableName}";`);
+    await connection.query(`DROP TABLE IF EXISTS ${quoteTableName(tableName)};`);
   } catch (error) {
     console.error('Dropping table failed', tableName, error);
   }
@@ -514,27 +518,28 @@ export async function tableFromFile(file: File | null): Promise<null | Error> {
     } else {
       await db.registerFileHandle(sourceName, file, DuckDBDataProtocol.BROWSER_FILEREADER, true);
 
+      const quotedTableName = quoteTableName(tableName);
       if (fileExt === 'csv') {
         await c.query(`
-            CREATE TABLE '${tableName}' AS
+            CREATE TABLE ${quotedTableName} AS
             SELECT *
             FROM read_csv('${sourceName}', header = true, auto_detect = true, sample_size = -1);
           `);
       } else if (fileExt === 'json') {
         await c.query(`
-            CREATE TABLE '${tableName}' AS
+            CREATE TABLE ${quotedTableName} AS
             SELECT *
             FROM read_json_auto('${sourceName}');
           `);
       } else if (fileExt === 'geojson') {
         await c.query(`
-            CREATE TABLE '${tableName}' AS
+            CREATE TABLE ${quotedTableName} AS
             SELECT *
             FROM ST_READ('${sourceName}', keep_wkb = TRUE);
           `);
       } else if (fileExt === 'parquet') {
         await c.query(`
-            CREATE TABLE '${tableName}' AS
+            CREATE TABLE ${quotedTableName} AS
             SELECT *
             FROM read_parquet('${sourceName}')
           `);

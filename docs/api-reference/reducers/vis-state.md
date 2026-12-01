@@ -5,6 +5,7 @@
 - [visStateUpdaters](#visstateupdaters)
   - [addFilterUpdater](#addfilterupdater)
   - [addLayerUpdater](#addlayerupdater)
+  - [addToDatasetUpdater](#addtodatasetupdater)
   - [applyCPUFilterUpdater](#applycpufilterupdater)
   - [enlargeFilterUpdater](#enlargefilterupdater)
   - [INITIAL\_VIS\_STATE](#initial_vis_state)
@@ -20,6 +21,7 @@
   - [mapClickUpdater](#mapclickupdater)
   - [receiveMapConfigUpdater](#receivemapconfigupdater)
   - [removeDatasetUpdater](#removedatasetupdater)
+  - [removeFromDatasetUpdater](#removefromdatasetupdater)
   - [removeFilterUpdater](#removefilterupdater)
   - [removeLayerUpdater](#removelayerupdater)
   - [reorderLayerUpdater](#reorderlayerupdater)
@@ -100,6 +102,22 @@ Add a new layer
 -   `state` **[Object][69]** `visState`
 -   `action` **[Object][69]** action
     -   `action.props` **[Object][69]** new layer props
+
+Returns **[Object][69]** nextState
+
+### addToDatasetUpdater
+
+Append or upsert rows on an existing in-memory row or Arrow dataset. Keeps layers and re-runs filters. DuckDB tables warn and are left unchanged (INSERT not implemented). Nested, binary, and geoarrow Arrow columns are rejected.
+
+-   **Action**: [`addToDataset`](../actions/actions.md#addtodataset)
+
+**Parameters**
+
+-   `state` **[Object][69]** `visState`
+-   `action` **[Object][69]** action
+    -   `action.dataId` **[string][70]** dataset id
+    -   `action.rows` rows to append or upsert
+    -   `action.options.upsertBy` **[string][70]** (optional) unique key field
 
 Returns **[Object][69]** nextState
 
@@ -202,7 +220,7 @@ Returns **[Object][69]** nextState
 
 ### layerTypeChangeUpdater
 
-Update layer type. Previews layer config will be copied if applicable.
+Update layer type. Previous layer config will be copied if applicable.
 
 -   **Action**: [`layerTypeChange`][79]
 
@@ -318,6 +336,22 @@ Remove a dataset and all layers, filters, tooltip configs that based on it
 
 Returns **[Object][69]** nextState
 
+### removeFromDatasetUpdater
+
+Delete rows by index or by field values from an existing in-memory row or Arrow dataset. Keeps layers. DuckDB tables warn and are left unchanged.
+
+-   **Action**: [`removeFromDataset`](../actions/actions.md#removefromdataset)
+
+**Parameters**
+
+-   `state` **[Object][69]** `visState`
+-   `action` **[Object][69]** action
+    -   `action.dataId` **[string][70]** dataset id
+    -   `action.rowIndexes` row indexes (optional)
+    -   `action.byField` `{field, values}` matcher (optional)
+
+Returns **[Object][69]** nextState
+
 ### removeFilterUpdater
 
 Remove a filter
@@ -328,7 +362,7 @@ Remove a filter
 
 -   `state` **[Object][69]** `visState`
 -   `action` **[Object][69]** action
-    -   `action.idx` **[Number][74]** index of filter to b e removed
+    -   `action.idx` **[Number][74]** index of filter to be removed
 
 Returns **[Object][69]** nextState
 
@@ -342,7 +376,7 @@ remove layer
 
 -   `state` **[Object][69]** `visState`
 -   `action` **[Object][69]** action
-    -   `action.idx` **[Number][74]** index of layer to b e removed
+    -   `action.idx` **[Number][74]** index of layer to be removed
 
 Returns **[Object][69]** nextState
 
@@ -389,7 +423,8 @@ Returns **[Object][69]** nextState
 
 ### setFilterUpdater
 
-Update filter property
+Update a filter property. See the [saved filter schema](../schemas/README.md#saved-filters-v1)
+for field names and examples; the updater operates on live filter state.
 
 -   **Action**: [`setFilter`][92]
 
@@ -688,7 +723,7 @@ Returns **[Object][69]** nextState
 
 [66]: #parameters-30
 
-[67]: ../advanced-usage/using-updaters.md
+[67]: ../advanced-usages/using-updaters.md
 
 [68]: ../actions/actions.md#addfilter
 
