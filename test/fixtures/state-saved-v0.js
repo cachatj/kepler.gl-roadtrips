@@ -403,7 +403,8 @@ export const savedStateV0 = {
               filled: true,
               extruded: false,
               wireframe: false,
-              'hi-precision': false
+              'hi-precision': false,
+              allowHover: true
             }
           }
         ],
@@ -901,7 +902,7 @@ export const mergedFilters = [
       interval: '5-second',
       defaultTimeFormat: 'L  LTS',
       type: 'histogram',
-      aggregation: 'sum'
+      aggregation: 'average'
     },
     yAxis: null,
     domain: [1453770124000, 1453770810000],
@@ -1071,7 +1072,17 @@ mergedLayer0.config = {
     radiusRange: [1, 100],
     allowHover: true,
     showNeighborOnHover: false,
-    showHighlightColor: true
+    showHighlightColor: true,
+    glowEnabled: false,
+    glowExtent: 2,
+    glowStrength: 0.5,
+    pulseEnabled: false,
+    pulseMode: 'pulse',
+    pulseSpeed: 1,
+    pulseExpansion: 2,
+    pulseTrigger: 'continuous',
+    pulseTimeField: '',
+    pulseDurationMs: 1000
   }
 };
 
@@ -1121,6 +1132,8 @@ mergedLayer1.config = {
   hidden: false,
   visConfig: {
     opacity: 0.41,
+    sourceOpacity: 1,
+    targetOpacity: 1,
     thickness: 2,
     targetColor: null,
     colorRange: {
@@ -1129,7 +1142,10 @@ mergedLayer1.config = {
       category: 'Uber',
       colors: ['#5A1846', '#900C3F', '#C70039', '#E3611C', '#F1920E', '#FFC300']
     },
-    sizeRange: [0, 10]
+    sizeRange: [0, 10],
+    targetArrowEnabled: false,
+    targetArrowShape: 'chevron',
+    targetArrowSize: 16
   }
 };
 
@@ -1220,7 +1236,17 @@ mergedLayer2.config = {
     radiusRange: [1, 854.16],
     allowHover: true,
     showNeighborOnHover: false,
-    showHighlightColor: true
+    showHighlightColor: true,
+    glowEnabled: false,
+    glowExtent: 2,
+    glowStrength: 0.5,
+    pulseEnabled: false,
+    pulseMode: 'pulse',
+    pulseSpeed: 1,
+    pulseExpansion: 2,
+    pulseTrigger: 'continuous',
+    pulseTimeField: '',
+    pulseDurationMs: 1000
   },
   animation: {enabled: false}
 };
@@ -1237,6 +1263,7 @@ mergedLayer3.config = {
   dataId: '9h10t7fyb',
   label: 'begintrip_hex',
   color: [241, 92, 23],
+  columnMode: 'points',
   columns: {
     lat: {
       value: 'begintrip_lat',
@@ -1277,6 +1304,7 @@ mergedLayer3.config = {
     enable3d: true,
     opacity: 0.8,
     worldUnitSize: 0.5,
+    zeroCountHeight: false,
     resolution: 8,
     colorRange: {
       name: 'Global Warming',
@@ -1350,6 +1378,11 @@ mergedLayer4.config = {
   heightDomain: [0, 1],
   heightScale: 'linear',
 
+  // add elevation offset visual channel
+  elevationOffsetField: null,
+  elevationOffsetDomain: [0, 1],
+  elevationOffsetScale: 'linear',
+
   // add radius visual channel
   radiusField: null,
   radiusDomain: [0, 1],
@@ -1408,13 +1441,21 @@ mergedLayer4.config = {
     sizeRange: [0, 10],
     radiusRange: [0, 50],
     heightRange: [0, 500],
-    elevationScale: 5,
+    elevationScale: 1,
     fixedHeight: false,
+    invertHeight: false,
+    elevationOffset: 0,
+    elevationOffsetRange: [0, 500],
+    fixedElevation: true,
     stroked: false,
     filled: true,
     enable3d: false,
     wireframe: false,
-    strokeOpacity: 0.8
+    strokeOpacity: 0.8,
+    dashedLines: false,
+    dashLength: 3,
+    gapLength: 2,
+    allowHover: true
   },
   animation: {enabled: false}
 };
@@ -1503,6 +1544,7 @@ export const mergedInteractions = {
     ...defaultInteractionConfig.tooltip,
     enabled: true,
     config: {
+      timezone: null,
       compareMode: false,
       compareType: 'absolute',
       fieldsToShow: {

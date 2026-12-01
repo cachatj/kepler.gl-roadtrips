@@ -10,6 +10,7 @@
 
     <link href="https://api.tiles.mapbox.com/mapbox-gl-js/v1.1.1/mapbox-gl.css" rel="stylesheet">
     <link href="https://unpkg.com/maplibre-gl@^3/dist/maplibre-gl.css" rel="stylesheet">
+    <link rel="stylesheet" href="/tailwind.css">
 
     <!-— facebook open graph tags -->
     <meta property="og:url" content="http://kepler.gl/" />
@@ -29,21 +30,9 @@
     <meta name="twitter:description" content="Kepler.gl is a powerful web-based geospatial data analysis tool. Built on a high performance rendering engine and designed for large-scale data sets.">
     <meta name="twitter:image" content="https://d1a3f4spazzrp4.cloudfront.net/kepler.gl/kepler.gl-meta-tag.png" />
 
-    <!-- Google Analytics -->
-    <!-- Global site tag (gtag.js) - Google Analytics -->
-    <script async src="https://www.googletagmanager.com/gtag/js?id=UA-64694404-19"></script>
-    <script>
-      window.dataLayer = window.dataLayer || [];
-      function gtag(){dataLayer.push(arguments);}
-      gtag('js', new Date());
-      gtag('config', 'UA-64694404-19', {
-        page_path: location.pathname + location.search + location.hash
-      });
-    </script>
-
-    <link rel="stylesheet" href="/bundle.css">
     <style>
-      body {margin: 0; padding: 0; overflow-x: hidden;}
+      html {margin: 0; padding: 0; width: 100%; min-height: 100%; overflow-x: hidden;}
+      body, #root {margin: 0; padding: 0; width: 100%; min-height: 100%;}
     </style>
   </head>
   <body>

@@ -1,21 +1,33 @@
 // SPDX-License-Identifier: MIT
 // Copyright contributors to the kepler.gl project
 
-import pick from 'lodash/pick';
+import pick from 'es-toolkit/compat/pick';
 import {VERSIONS} from './versions';
 import {LAYER_VIS_CONFIGS, FILTER_VIEW_TYPES} from '@kepler.gl/constants';
-import {colorRangeBackwardCompatibility, isFilterValidToSave, findById} from '@kepler.gl/utils';
+import {migrateLegacyScenegraphVisConfig} from '@kepler.gl/layers';
+import {
+  colorRangeBackwardCompatibility,
+  normalizeCameraBookmarks,
+  normalizeCameraTour,
+  normalizeLayerPropertyTransitions,
+  isFilterValidToSave,
+  findById,
+  isPlainObject
+} from '@kepler.gl/utils';
 import {notNullorUndefined} from '@kepler.gl/common-utils';
 import Schema from './schema';
-import cloneDeep from 'lodash/cloneDeep';
+import cloneDeep from 'es-toolkit/compat/cloneDeep';
 import {
   AddDataToMapOptions,
+  CameraBookmark,
+  CameraTour,
   AnimationConfig,
   Editor,
   FileLoading,
   FileLoadingProgress,
   Filter,
   InteractionConfig,
+  LayerOrder,
   MapInfo,
   ParsedFilter,
   ParsedLayer,
@@ -28,9 +40,11 @@ import {
   SavedVisState,
   SplitMap,
   ValueOf,
-  Effect
+  Effect,
+  Annotation,
+  ChartConfig
 } from '@kepler.gl/types';
-import {Datasets} from '@kepler.gl/table';
+import {Datasets, GroupByOp, JoinOp, SuitabilityOp} from '@kepler.gl/table';
 import {Layer, LayerClassesType} from '@kepler.gl/layers';
 import {Loader} from '@loaders.gl/loader-utils';
 import KeplerGLSchema from './schema-manager';
@@ -46,20 +60,33 @@ export type modifiedType = {
   strokeColorRange?: any;
   filled?: boolean;
   stroked?: boolean;
+  scenegraph?: string;
 };
 
 export interface VisState {
+  cameraTour: CameraTour | null;
+  cameraBookmarks: CameraBookmark[];
   mapInfo: MapInfo;
   layers: Layer[];
   layerData: any[];
   layerToBeMerged: any[];
-  layerOrder: string[];
+  layerOrder: LayerOrder;
+  layerOrderToBeMerged: any[] | null;
   effects: Effect[];
   effectOrder: string[];
+  charts: ChartConfig[];
+  chartsToBeMerged: ChartConfig[];
+  annotations: Annotation[];
+  annotationsToBeMerged: any[];
+  selectedAnnotationId: string | null;
+  isEditingAnnotationText: boolean;
   filters: Filter[];
   filterToBeMerged: any[];
   datasets: Datasets;
   editingDataset: string | undefined;
+  groupBys: GroupByOp[];
+  joins: JoinOp[];
+  suitabilities: SuitabilityOp[];
   interactionConfig: InteractionConfig;
   interactionToBeMerged: any;
   layerBlending: string;
@@ -75,7 +102,15 @@ export interface VisState {
   splitMapsToBeMerged: SplitMap[];
   fileLoading: FileLoading | false;
   fileLoadingProgress: FileLoadingProgress;
+  /** Parsed files held until the Add Data button commits them. */
+  stagedToAdd: any[] | null;
   loadingIndicatorValue: number;
+  /** Per-dataset download progress (0–100) while hydrating remote files. */
+  loadingProgress: Record<string, number>;
+  /** Remote datasets whose download finished and whose parse is still running. */
+  loadingProcessing?: Record<string, boolean>;
+  /** Latest in-flight replacement for each original dataset; never saved. */
+  pendingDatasetReplacements?: Record<string, {requestId: string; targetId?: string}>;
   loaders: Loader[];
   loadOptions: object;
   initialState?: Partial<VisState>;
@@ -83,6 +118,7 @@ export interface VisState {
   schema: typeof KeplerGLSchema;
   preserveLayerOrder?: string[];
   preserveFilterOrder?: string[];
+  preserveAnnotationOrder?: string[];
   preserveDatasetOrder?: string[];
   isMergingDatasets: {
     [datasetId: string]: boolean;
@@ -388,8 +424,9 @@ class ColumnSchemaV1 extends Schema {
 class TextLabelSchemaV1 extends Schema {
   save(textLabel) {
     return {
-      [this.key]: textLabel.map(tl => ({
+      [this.key]: textLabel.map(({angleField, ...tl}) => ({
         ...tl,
+        ...(angleField ? {angleField} : {}),
         field: tl.field ? pick(tl.field, ['name', 'type']) : null
       }))
     };
@@ -504,6 +541,13 @@ const visConfigModificationV1 = {
     }
 
     return modified;
+  },
+  '3D': visConfig => {
+    const migrated = migrateLegacyScenegraphVisConfig(visConfig);
+    if (!migrated || migrated.scenegraph === visConfig?.scenegraph) {
+      return {};
+    }
+    return {scenegraph: migrated.scenegraph};
   }
 };
 
@@ -531,6 +575,17 @@ class VisConfigSchemaV1 extends Schema {
   }
 }
 
+class LayerPropertyTransitionsSchema extends Schema {
+  save(value: unknown) {
+    const propertyTransitions = normalizeLayerPropertyTransitions(value);
+    return propertyTransitions !== undefined ? {propertyTransitions} : {};
+  }
+
+  load(value: unknown) {
+    return this.save(value);
+  }
+}
+
 export const layerPropsV1 = {
   id: null,
   type: null,
@@ -543,11 +598,15 @@ export const layerPropsV1 = {
       label: null,
       color: null,
       highlightColor: null,
+      tooltipFields: null,
+      uniqueIdField: null,
       columns: new ColumnSchemaV1({
         version: VERSIONS.v1,
         key: 'columns'
       }),
       isVisible: null,
+      isIncludedInLegend: null,
+      propertyTransitions: new LayerPropertyTransitionsSchema({key: 'propertyTransitions'}),
       visConfig: new VisConfigSchemaV1({
         version: VERSIONS.v1
       }),
@@ -571,9 +630,23 @@ export class LayerSchemaV0 extends Schema {
     const [visState] = parents.slice(-1);
 
     return {
-      [this.key as 'layers']: visState.layerOrder.reduce((saved, layerId) => {
-        // save layers according to their rendering order
-        const layer = findById(layerId)(layers);
+      [this.key as 'layers']: visState.layerOrder.reduce((saved, entry) => {
+        if (isPlainObject(entry)) {
+          const group = entry as Record<string, unknown>;
+          const groupLayerOrder = group.layerOrder as any[];
+          if (groupLayerOrder) {
+            groupLayerOrder.forEach(nestedEntry => {
+              if (typeof nestedEntry === 'string') {
+                const layer = findById(nestedEntry)(layers);
+                if (layer?.isValidToSave()) {
+                  saved.push(this.savePropertiesOrApplySchema(layer).layers);
+                }
+              }
+            });
+          }
+          return saved;
+        }
+        const layer = findById(entry as string)(layers);
         if (layer?.isValidToSave()) {
           saved.push(this.savePropertiesOrApplySchema(layer).layers);
         }
@@ -665,7 +738,15 @@ class InteractionSchemaV0 extends Schema {
   }
 }
 
-const interactionPropsV1 = [...interactionPropsV0, 'geocoder', 'coordinate'];
+const interactionPropsV1 = [
+  'tooltip',
+  'legend',
+  'brush',
+  'geocoder',
+  'coordinate',
+  'annotation',
+  'zoomOpacity'
+];
 
 export class InteractionSchemaV1 extends Schema {
   key = 'interactionConfig';
@@ -678,16 +759,21 @@ export class InteractionSchemaV1 extends Schema {
     // save config even if disabled,
     return Array.isArray(this.properties)
       ? {
-          [this.key]: this.properties.reduce(
-            (accu, key) => ({
+          [this.key]: this.properties.reduce((accu, key) => {
+            const interaction = interactionConfig[key as keyof InteractionConfig];
+            // Older saved states may not have annotation or zoomOpacity.
+            if (!interaction) {
+              return accu;
+            }
+            const config = 'config' in interaction ? interaction.config : undefined;
+            return {
               ...accu,
               [key]: {
-                ...interactionConfig[key].config,
-                enabled: interactionConfig[key].enabled
+                ...(config || {}),
+                enabled: interaction.enabled
               }
-            }),
-            {}
-          )
+            };
+          }, {})
         }
       : {};
   }
@@ -791,8 +877,71 @@ export const effectPropsV1 = {
   id: null,
   type: null,
   isEnabled: null,
-  parameters: null
+  parameters: null,
+  animation: null
 };
+
+export const chartPropsV1 = {
+  id: null,
+  title: null,
+  type: null,
+  dataId: null,
+  applyFilters: null,
+  pinned: null,
+  display: null,
+  crossFilter: null,
+  xAxis: null,
+  yAxis: null,
+  groupBy: null,
+  value: null,
+  axis: null,
+  numGroups: null,
+  groupOthers: null,
+  colorBy: null,
+  chartDisplay: null,
+  layerId: null,
+  layerChartType: null
+};
+
+export class ChartsSchema extends Schema {
+  key = 'charts';
+
+  save(charts) {
+    if (!Array.isArray(charts) || !charts.length) {
+      // Keep saved maps unchanged when the charts panel is unused.
+      return {};
+    }
+    return {
+      [this.key]: charts.map(
+        chart =>
+          this.savePropertiesOrApplySchema({
+            ...chart,
+            display: {
+              ...chart.display,
+              isConfigActive: false,
+              isJsonEditorActive: false
+            }
+          }).charts
+      )
+    };
+  }
+
+  load(charts) {
+    if (!Array.isArray(charts)) {
+      return {[this.key]: []};
+    }
+    return {
+      [this.key]: charts.map(chart => {
+        const loaded = this.loadPropertiesOrApplySchema(chart, charts).charts;
+        // Older saved maps omit `pinned`; keep charts visible like the legend.
+        return {
+          ...loaded,
+          pinned: loaded.pinned !== false
+        };
+      })
+    };
+  }
+}
 export class EffectsSchema extends Schema {
   key = 'effects';
 
@@ -831,12 +980,76 @@ export class EffectsSchema extends Schema {
   }
 }
 
+const annotationPropsV1 = {
+  verticalScale: null,
+  elevation: null,
+  rulerStyle: null,
+  labelBackground: null,
+  viewport: null,
+  readout: null,
+  geographicReadout: null,
+  id: null,
+  kind: null,
+  isVisible: null,
+  propertyTransitions: new LayerPropertyTransitionsSchema({key: 'propertyTransitions'}),
+  autoSize: null,
+  autoSizeY: null,
+  anchorPoint: null,
+  label: null,
+  editorState: null,
+  mapIndex: null,
+  lineColor: null,
+  lineWidth: null,
+  textWidth: null,
+  textHeight: null,
+  textVerticalAlign: null,
+  textSide: null,
+  textVerticalPosition: null,
+  armLength: null,
+  angle: null,
+  radiusInMeters: null,
+  endPoint: null,
+  showCustomText: null,
+  showDistance: null
+};
+
+export class AnnotationsSchema extends Schema {
+  key = 'annotations';
+
+  save(annotations) {
+    return {
+      [this.key]: annotations.map(annotation => {
+        const {viewport, readout} = annotation;
+        // Older loaders reject a geographic annotation containing the viewport-only readout key.
+        const compatible =
+          !viewport && readout
+            ? {...annotation, readout: undefined, geographicReadout: readout}
+            : annotation;
+        return this.savePropertiesOrApplySchema(compatible).annotations;
+      })
+    };
+  }
+
+  load(annotations) {
+    return {
+      [this.key]: annotations.map(annotation => {
+        const {geographicReadout, ...loaded} =
+          this.loadPropertiesOrApplySchema(annotation).annotations;
+        return !loaded.viewport && geographicReadout != null
+          ? {...loaded, readout: geographicReadout}
+          : loaded;
+      })
+    };
+  }
+}
+
 export const filterPropsV1 = {
   ...filterPropsV0,
   plotType: new PlotTypeSchema({
     version: VERSIONS.v1
   }),
   animationWindow: null,
+  animationLoop: null,
   yAxis: new DimensionFieldSchema({
     version: VERSIONS.v1,
     key: 'yAxis',
@@ -857,9 +1070,13 @@ export const filterPropsV1 = {
   syncTimelineMode: null,
 
   enabled: null,
+  inverted: null,
 
   invertTrendColor: null,
-  timezone: null
+  timezone: null,
+
+  // Optional end timestamp for duration-based time animation (#3198)
+  endName: null
 };
 
 export const propertiesV0 = {
@@ -879,7 +1096,35 @@ export const propertiesV0 = {
   overlayBlending: null
 };
 
+class CameraBookmarksSchema extends Schema {
+  key = 'cameraBookmarks';
+
+  save(value: unknown) {
+    const bookmarks = normalizeCameraBookmarks(value);
+    return bookmarks.length ? {[this.key]: bookmarks} : {};
+  }
+
+  load(value: unknown) {
+    return {[this.key]: normalizeCameraBookmarks(value)};
+  }
+}
+
+class CameraTourSchema extends Schema {
+  key = 'cameraTour';
+
+  save(value: unknown) {
+    const tour = normalizeCameraTour(value);
+    return tour ? {[this.key]: tour} : {};
+  }
+
+  load(value: unknown) {
+    return {[this.key]: normalizeCameraTour(value)};
+  }
+}
+
 export const propertiesV1 = {
+  cameraTour: new CameraTourSchema(),
+  cameraBookmarks: new CameraBookmarksSchema(),
   filters: new FilterSchemaV0({
     version: VERSIONS.v1,
     properties: filterPropsV1
@@ -891,6 +1136,14 @@ export const propertiesV1 = {
   effects: new EffectsSchema({
     version: VERSIONS.v1,
     properties: effectPropsV1
+  }),
+  charts: new ChartsSchema({
+    version: VERSIONS.v1,
+    properties: chartPropsV1
+  }),
+  annotations: new AnnotationsSchema({
+    version: VERSIONS.v1,
+    properties: annotationPropsV1
   }),
   interactionConfig: new InteractionSchemaV1({
     version: VERSIONS.v1,
@@ -906,7 +1159,9 @@ export const propertiesV1 = {
     version: VERSIONS.v1,
     properties: {
       currentTime: null,
-      speed: null
+      speed: null,
+      timeFormat: null,
+      timezone: null
     },
     key: 'animationConfig'
   }),
@@ -917,7 +1172,12 @@ export const propertiesV1 = {
       visible: null
     },
     key: 'editor'
-  })
+  }),
+  layerOrder: null,
+  groupBys: null,
+  joins: null
+  // suitabilities is intentionally absent: the op config is ephemeral and only the
+  // derived dataset is persisted. A `null` entry here would write it to saved maps.
 };
 
 export class VisStateSchemaV1 extends Schema {

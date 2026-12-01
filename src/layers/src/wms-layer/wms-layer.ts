@@ -2,9 +2,10 @@
 // Copyright contributors to the kepler.gl project
 
 import {notNullorUndefined} from '@kepler.gl/common-utils';
+import type {BitmapLayerPickingInfo} from '@deck.gl/layers';
 import {DatasetType, WMSDatasetMetadata, LAYER_TYPES} from '@kepler.gl/constants';
 import {WMSLayer as DeckWMSLayer} from '@kepler.gl/deckgl-layers';
-import {KeplerTable as KeplerDataset} from '@kepler.gl/table';
+import {KeplerTable as KeplerDataset, buildWmsGetLegendGraphicUrl} from '@kepler.gl/table';
 import {
   AnimationConfig,
   Field,
@@ -32,17 +33,27 @@ export type WMSTile = {
 
 export const wmsTileVisConfigs = {
   opacity: 'opacity' as const,
-  transparent: 'transparent' as const
+  transparent: 'transparent' as const,
+  allowHover: {
+    type: 'boolean',
+    defaultValue: false,
+    label: 'layerVisConfigs.allowHover',
+    description: 'layerVisConfigs.allowHoverDescription',
+    group: '',
+    property: 'allowHover'
+  } as VisConfigBoolean
 };
 
 export type WMSLayerVisConfig = {
   opacity: number;
   transparent?: boolean;
+  allowHover: boolean;
   wmsLayer: {
     name: string;
     title: string;
     boundingBox: number[][];
     queryable: boolean;
+    legendUrl?: string | null;
   } | null;
 };
 
@@ -54,6 +65,7 @@ export type WMSLayerConfig = LayerBaseConfig & {
 export type WMSLayerVisConfigSettings = AbstractTileLayerVisConfigSettings & {
   opacity: VisConfigNumber;
   transparent: VisConfigBoolean;
+  allowHover: VisConfigBoolean;
   wmsLayer: VisConfigSelection;
 };
 
@@ -68,9 +80,6 @@ export default class WMSLayer extends AbstractTileLayer<WMSTile, any[]> {
   declare config: WMSLayerConfig;
   declare visConfigSettings: WMSLayerVisConfigSettings;
 
-  // Store reference to the deck layer for feature info access
-  private deckLayerRef: DeckWMSLayer | null = null;
-
   // Constructor
   constructor(
     props: ConstructorParameters<typeof AbstractTileLayer>[0] & {
@@ -82,6 +91,7 @@ export default class WMSLayer extends AbstractTileLayer<WMSTile, any[]> {
     const defaultWmsLayer = props.layers?.[0] ?? null;
 
     this.registerVisConfig(wmsTileVisConfigs);
+
     this.updateLayerVisConfig({
       opacity: 0.8, // Default opacity
       wmsLayer: defaultWmsLayer,
@@ -121,6 +131,30 @@ export default class WMSLayer extends AbstractTileLayer<WMSTile, any[]> {
     return [DatasetType.WMS_TILE];
   }
 
+  // Image overlay has no fill/stroke encoding to show in the map legend
+  getLegendVisualChannels() {
+    return {};
+  }
+
+  getLegendImageUrl(): string | null {
+    const serviceLayer = this._getCurrentServiceLayer();
+    if (!serviceLayer?.name) {
+      return null;
+    }
+    const refreshedLegendUrl = this._getRefreshedServiceLayer(serviceLayer.name)?.legendUrl;
+    const legendUrl = refreshedLegendUrl || serviceLayer.legendUrl;
+    if (legendUrl) {
+      return legendUrl;
+    }
+    const tilesetDataUrl = this.meta?.tilesetDataUrl;
+    if (typeof tilesetDataUrl === 'string' && tilesetDataUrl) {
+      return buildWmsGetLegendGraphicUrl(tilesetDataUrl, serviceLayer.name, {
+        version: this.meta?.wmsVersion
+      });
+    }
+    return null;
+  }
+
   protected initTileDataset() {
     // Provide dummy accessors for raster/WMS
     return new TileDataset<WMSTile, any[]>({
@@ -134,6 +168,14 @@ export default class WMSLayer extends AbstractTileLayer<WMSTile, any[]> {
   accessRowValue(_field?: Field, _indexKey?: number | null) {
     // WMS layers are raster, so no row access; return a dummy accessor
     return () => null;
+  }
+
+  getDataUpdateTriggers(dataset: KeplerDataset) {
+    const triggers = super.getDataUpdateTriggers(dataset);
+    return {
+      ...triggers,
+      getMeta: {...triggers.getMeta, wmsLayer: this._getCurrentServiceLayer()?.name ?? null}
+    };
   }
 
   formatLayerData(datasets, oldLayerData, animationConfig): WMSLayerData {
@@ -159,20 +201,64 @@ export default class WMSLayer extends AbstractTileLayer<WMSTile, any[]> {
     return visConfig.wmsLayer ?? null;
   }
 
+  _getRefreshedServiceLayer(layerName: string) {
+    const layers = this.meta?.layers;
+    if (!Array.isArray(layers)) {
+      return null;
+    }
+    return layers.find(layer => layer?.name === layerName) ?? null;
+  }
+
   updateLayerMeta(dataset: KeplerDataset): void {
     if (dataset.type !== DatasetType.WMS_TILE) {
       return;
     }
 
+    const metadata = dataset.metadata as WMSDatasetMetadata | undefined;
     const currentLayer = this._getCurrentServiceLayer();
-    if (currentLayer && currentLayer.boundingBox) {
+    const refreshedLayer =
+      currentLayer?.name && metadata?.layers
+        ? metadata.layers.find(layer => layer.name === currentLayer.name)
+        : undefined;
+
+    if (currentLayer && refreshedLayer) {
+      this.updateLayerVisConfig({
+        wmsLayer: {
+          ...currentLayer,
+          ...refreshedLayer
+        }
+      });
+    }
+
+    const selectedLayer = this._getCurrentServiceLayer();
+    this.updateMeta({bounds: selectedLayer?.boundingBox ?? null});
+
+    if (metadata?.layers) {
       this.updateMeta({
-        bounds: currentLayer.boundingBox
+        layers: metadata.layers
+      });
+    }
+    if (metadata?.tilesetDataUrl) {
+      this.updateMeta({
+        tilesetDataUrl: metadata.tilesetDataUrl,
+        wmsVersion: metadata.version
+      });
+    }
+    if (metadata?.attribution) {
+      this.updateMeta({
+        attribution: {title: metadata.attribution, url: metadata.tilesetDataUrl || ''}
+      });
+    } else if (metadata?.label) {
+      this.updateMeta({
+        attribution: {title: metadata.label, url: metadata.tilesetDataUrl || ''}
       });
     }
   }
 
   hasHoveredObject(objectInfo: any) {
+    if (!this.config.visConfig.allowHover) {
+      return null;
+    }
     // For WMS layers, we consider it hovered if the layer is picked
     // The actual feature info will be retrieved via getHoverData
     if (this.isLayerHovered(objectInfo)) {
@@ -191,6 +277,9 @@ export default class WMSLayer extends AbstractTileLayer<WMSTile, any[]> {
     animationConfig: AnimationConfig,
     hoverInfo: {index: number; x?: number; y?: number}
   ) {
+    if (!this.config.visConfig.allowHover) {
+      return null;
+    }
     // Check if this is a WMS feature info object from clicked state
     if (object?.wmsFeatureInfo) {
       if (Array.isArray(object.wmsFeatureInfo)) {
@@ -225,42 +314,63 @@ export default class WMSLayer extends AbstractTileLayer<WMSTile, any[]> {
 
   renderLayer(opts) {
     const {visConfig} = this.config;
-    const {data, interactionConfig, layerCallbacks} = opts;
+    const {data, interactionConfig, layerCallbacks, mapState} = opts;
     const wmsLayer = this._getCurrentServiceLayer();
     if (!wmsLayer) {
       return [];
     }
     const {name: wmsLayerName, queryable} = wmsLayer;
     const defaultLayerProps = this.getDefaultDeckLayerProps(opts);
-    const pickable = interactionConfig?.tooltip?.enabled && queryable;
+    const pickable = Boolean(
+      interactionConfig?.tooltip?.enabled && queryable && visConfig.allowHover
+    );
+
+    // Append `-globe` to the id in globe mode so switching view modes remounts the
+    // deck layer. deck.gl's BitmapLayer only re-tessellates its mesh when `bounds`
+    // change, so without a remount a WMS image loaded in 2D keeps its flat quad and
+    // cuts straight through the sphere until the next image happens to load.
+    const globeSuffix = mapState?.globe?.enabled ? '-globe' : '';
 
     const deckLayer = new DeckWMSLayer({
-      id: `${this.id}-WMSLayer` as string,
+      id: `${this.id}-WMSLayer${globeSuffix}` as string,
       idx: defaultLayerProps.idx,
       serviceType: 'wms',
       data: data.tilesetDataUrl,
       layers: [wmsLayerName],
       opacity: visConfig.opacity,
       transparent: visConfig.transparent,
+      // layer should be visible and, if splitMap, shown in one of the panels
+      visible: defaultLayerProps.visible,
       pickable,
       // @ts-ignore
-      onClick: pickable ? this._onClick.bind(this, layerCallbacks) : null
+      onClick: pickable
+        ? info => {
+            // Let deck propagate the click so the pending selection is recorded.
+            void this._onClick(layerCallbacks, info);
+          }
+        : null
     });
-
-    // Store reference to the deck layer for feature info access
-    this.deckLayerRef = deckLayer;
 
     return [deckLayer];
   }
 
-  protected async _onClick(layerCallbacks, {bitmap, coordinate}) {
+  protected async _onClick(
+    layerCallbacks,
+    {
+      bitmap,
+      coordinate,
+      layer
+    }: Omit<BitmapLayerPickingInfo, 'bitmap'> & {
+      bitmap?: BitmapLayerPickingInfo['bitmap'];
+    }
+  ) {
     if (!bitmap) return null;
 
     const x = bitmap.pixel[0];
     const y = bitmap.pixel[1];
-    const featureInfo = await this.getWMSFeatureInfo(x, y);
+    // PickingInfo carries the actual composite layer for the clicked panel.
+    const featureInfo = await this.getWMSFeatureInfo(x, y, layer as DeckWMSLayer | null);
 
-    // Call the callback to update state with coordinate
     if (layerCallbacks?.onWMSFeatureInfo) {
       layerCallbacks.onWMSFeatureInfo({featureInfo, coordinate});
     }
@@ -271,11 +381,12 @@ export default class WMSLayer extends AbstractTileLayer<WMSTile, any[]> {
   // Method to retrieve WMS feature info asynchronously
   protected async getWMSFeatureInfo(
     x: number,
-    y: number
+    y: number,
+    deckLayer?: DeckWMSLayer | null
   ): Promise<Array<{name: string; value: string}> | null> {
     try {
-      if (this.deckLayerRef && typeof this.deckLayerRef.getFeatureInfoText === 'function') {
-        const featureInfoXml = await this.deckLayerRef.getFeatureInfoText(x, y);
+      if (deckLayer && typeof deckLayer.getFeatureInfoText === 'function') {
+        const featureInfoXml = await deckLayer.getFeatureInfoText(x, y);
         if (featureInfoXml) {
           // Parse the XML response to extract attributes
           const parsedAttributes = this.parseWMSFeatureInfo(featureInfoXml);

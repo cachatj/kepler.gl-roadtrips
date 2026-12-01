@@ -301,13 +301,15 @@ mergedH3Layer.config = {
       field: null,
       color: [255, 255, 255],
       size: 18,
+      weight: 400,
       offset: [0, 0],
       anchor: 'start',
       alignment: 'center',
       outlineWidth: 0,
       outlineColor: [255, 0, 0, 255],
       background: false,
-      backgroundColor: [0, 0, 200, 255]
+      backgroundColor: [0, 0, 200, 255],
+      collisionEnabled: false
     }
   ],
   colorUI: {

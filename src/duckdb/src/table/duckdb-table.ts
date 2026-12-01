@@ -2,8 +2,10 @@
 // Copyright contributors to the kepler.gl project
 
 import * as arrow from 'apache-arrow';
+import Console from 'global/console';
 
 import {
+  ALL_FIELD_TYPES,
   DatasetType,
   DATASET_FORMATS,
   GEOARROW_EXTENSIONS,
@@ -12,7 +14,7 @@ import {
 import {
   arrowSchemaToFields,
   isArrowData,
-  isGeoJson,
+  getGeoJsonFromLoaderResult,
   isKeplerGlMap,
   isRowObject,
   processArrowBatches
@@ -23,11 +25,14 @@ import {
   getApplicationConfig,
   DatabaseAdapter,
   DatabaseConnection,
+  compactArrowTable,
   isArrowTable,
-  isArrowVector
+  isArrowVector,
+  timeToUnixMilli
 } from '@kepler.gl/utils';
 
 import {
+  fieldTypeToColumnType,
   processCsvRowObject,
   processGeojson,
   processKeplerglJSONforDuckDb,
@@ -48,8 +53,11 @@ import {
   dropTableIfExists,
   getDuckDBColumnTypes,
   getDuckDBColumnTypesMap,
+  quoteColumnName,
+  quoteTableName,
   removeUnsupportedExtensions,
   restoreArrowTable,
+  setGeoArrowWKBExtension,
   restoreUnsupportedExtensions
 } from '../table/duckdb-table-utils';
 
@@ -67,6 +75,13 @@ const DUCKDB_WKB_COLUMN = 'wkb_geometry';
  in order to support Kepler maps saved before introduction of DuckDb plugin.
  */
 const KEPLER_GEOM_FROM_GEOJSON_COLUMN = '_geojson';
+
+const DUCKDB_ROW_EDIT_NOT_IMPLEMENTED =
+  'In-place row edits (append, upsert, delete) are not implemented for DuckDB tables. DuckDB INSERT is not supported yet. Use addDataToMap with keepExistingConfig to replace the table.';
+
+function warnDuckDbRowEdits(method: string): void {
+  Console.warn(`KeplerGlDuckDbTable.${method}: ${DUCKDB_ROW_EDIT_NOT_IMPLEMENTED}`);
+}
 
 /**
  * Names of columns that most likely contain binary wkb geometry
@@ -100,33 +115,102 @@ export class KeplerGlDuckDbTable extends KeplerTable {
     super(props);
   }
 
-  async importRowData({data, db, c}: ImportDataToDuckProps): Promise<void> {
+  async importRowData(
+    {data, db, c}: ImportDataToDuckProps,
+    restoreSavedGeoJson = false
+  ): Promise<void> {
     try {
       const {fields, rows} = data;
 
+      const columnTypes = fields.map(field => {
+        const explicitDuckDBColumnType = (field as typeof field & {duckDBColumnType?: string})
+          .duckDBColumnType;
+        // Saved projects store geometry as hex WKB or GeoJSON, not DuckDB's binary representation.
+        const savedGeometryColumn = restoreSavedGeoJson && field.type === ALL_FIELD_TYPES.geojson;
+        // An inferred WKT property was already stored as text, so keep it as text.
+        const savedGeometry = savedGeometryColumn && field.analyzerType !== 'GEOMETRY_FROM_STRING';
+        // The project processor can sniff serialized Arrow timestamps as VARCHAR even though
+        // the saved field still carries an epoch format. Restore the native timestamp column.
+        const savedArrowTimestamp =
+          restoreSavedGeoJson &&
+          field.type === ALL_FIELD_TYPES.timestamp &&
+          field.format === 'X' &&
+          explicitDuckDBColumnType === 'VARCHAR';
+        const duckDBColumnType = savedGeometryColumn
+          ? 'VARCHAR'
+          : savedArrowTimestamp
+          ? 'TIMESTAMP'
+          : explicitDuckDBColumnType ?? fieldTypeToColumnType(field.type);
+
+        if (!duckDBColumnType) {
+          throw new Error(
+            `Unsupported field type "${field.type}" for DuckDB column "${field.name}"`
+          );
+        }
+
+        return {
+          duckDBColumnType,
+          savedGeometry,
+          normalizeTimestamp: savedArrowTimestamp || explicitDuckDBColumnType === undefined
+        };
+      });
+
       // DATASET_FORMATS.keplergl loads data as any[][] instead of [{}]
       // TODO potential memory usage explosion: original data, new object and then DuckDb table
-      const rowsForDb = Array.isArray(rows[0])
-        ? rows.map(row => {
-            const newRow = {};
-            row.forEach((value, index) => {
-              newRow[fields[index].name] = value;
-            });
-            return newRow;
-          })
-        : rows;
+      const rowsForDb = rows.map(row => {
+        const isArrayRow = Array.isArray(row);
+        const newRow: Record<string, unknown> = isArrayRow ? {} : {...row};
+
+        fields.forEach((field, index) => {
+          const value = isArrayRow ? row[index] : row[field.name];
+          const timestamp =
+            columnTypes[index].normalizeTimestamp &&
+            field.type === ALL_FIELD_TYPES.timestamp &&
+            value !== null &&
+            value !== undefined
+              ? restoreSavedGeoJson &&
+                typeof value === 'string' &&
+                /^\d{4}-\d{2}-\d{2}T/.test(value)
+                ? Date.parse(value)
+                : timeToUnixMilli(value as string | number | Date, field.format || '')
+              : null;
+
+          newRow[field.name] =
+            timestamp !== null && Number.isFinite(timestamp)
+              ? new Date(timestamp).toISOString()
+              : value;
+        });
+
+        return newRow;
+      });
 
       await db.registerFileText(this.id, JSON.stringify(rowsForDb));
 
       const columns = fields.reduce((acc, field, index) => {
-        // @ts-expect-error TODO extend fields to contain duckDBColumnType
-        return `${acc}${index > 0 ? ',' : ''} '${field.name}': '${field.duckDBColumnType}'`;
+        const {duckDBColumnType} = columnTypes[index];
+        const columnName = field.name.replace(/'/g, "''");
+        return `${acc}${index > 0 ? ',' : ''} '${columnName}': '${duckDBColumnType}'`;
       }, '');
 
-      const createTableSql = `
-        CREATE TABLE '${this.label}' AS
-        SELECT *
-        FROM read_json('${this.id}',
+      const hasSavedGeometry = columnTypes.some(column => column.savedGeometry);
+      const projection = hasSavedGeometry
+        ? fields
+            .map((field, index) => {
+              const column = quoteColumnName(field.name);
+              if (!columnTypes[index].savedGeometry) return column;
+              return `CASE WHEN starts_with(ltrim(${column}), '{') THEN
+                ST_GeomFromGeoJSON(NULLIF(
+                  COALESCE(json_extract(${column}, '$.geometry'), ${column}::JSON), 'null'::JSON
+                ))
+                ELSE ST_GeomFromWKB(from_hex(${column})) END AS ${column}`;
+            })
+            .join(', ')
+        : '*';
+      const spatialSetup = hasSavedGeometry ? 'INSTALL spatial; LOAD spatial;' : '';
+      const createTableSql = `${spatialSetup}
+        CREATE TABLE ${quoteTableName(this.label)} AS
+        SELECT ${projection}
+        FROM read_json('${this.id.replace(/'/g, "''")}',
                        columns = {${columns}});
       `;
       await c.query(createTableSql);
@@ -141,13 +225,17 @@ export class KeplerGlDuckDbTable extends KeplerTable {
       const {rows} = data;
       await db.registerFileText(this.id, JSON.stringify(rows));
 
+      // Identifiers need double quotes; file paths stay single-quoted string literals.
+      const tableName = quoteTableName(this.label);
       const createTableSql = `
         install spatial;
         load spatial;
-        CREATE TABLE '${this.label}' AS 
+        CREATE TABLE ${tableName} AS
         SELECT *
         FROM ST_READ('${this.id}', keep_wkb = TRUE);
-        ALTER TABLE '${this.label}' RENAME '${DUCKDB_WKB_COLUMN}' TO '${KEPLER_GEOM_FROM_GEOJSON_COLUMN}';
+        ALTER TABLE ${tableName}
+        RENAME ${quoteColumnName(DUCKDB_WKB_COLUMN)}
+        TO ${quoteColumnName(KEPLER_GEOM_FROM_GEOJSON_COLUMN)};
       `;
 
       await c.query(createTableSql);
@@ -210,61 +298,84 @@ export class KeplerGlDuckDbTable extends KeplerTable {
     }
     const c = await db.connect();
 
-    const tableName = this.label;
-    await dropTableIfExists(c, tableName);
-
-    let format = this.metadata.format;
-    if (!format) {
-      // format is missing when we load Kepler.gl examples
-      if (Array.isArray(data.rows?.[0]) || typeof data.rows?.[0] === 'object') {
-        format = DATASET_FORMATS.row;
-      } else if (data.rows?.type === 'FeatureCollection') {
-        format = DATASET_FORMATS.geojson;
-      } else if (isArrowVector(data.cols?.[0])) {
-        format = DATASET_FORMATS.arrow;
-      }
-    }
-
-    let importDetails: ImportDataToDuckResult | undefined;
-    if (format === DATASET_FORMATS.row) {
-      await this.importRowData({data, db, c});
-    } else if (format === DATASET_FORMATS.geojson) {
-      importDetails = await this.importGeoJsonData({data, db, c});
-    } else if (format === DATASET_FORMATS.arrow) {
-      importDetails = await this.importArrowData({data, db, c});
-    } else {
-      console.error('Unrecognized format', format);
-    }
-
-    let fields: Field[] = [];
-    let cols: arrow.Vector[] = [];
-
     try {
-      const {geoarrowMetadata = {}, useNewFields = false} = importDetails || {};
+      const tableName = data.duckdbTableName ?? this.label;
+      // An explicit duckdbTableName reuses an existing table (for example, a SQL query result).
+      // Preserve it; only replace tables that Kepler will populate from imported data below.
+      if (!data.duckdbTableName) await dropTableIfExists(c, tableName);
 
-      const duckDbColumns = await getDuckDBColumnTypes(c, tableName);
-      const tableDuckDBTypes = getDuckDBColumnTypesMap(duckDbColumns);
-      const adjustedQuery = castDuckDBTypesForKepler(tableName, duckDbColumns);
-      const arrowResult = await c.query(adjustedQuery);
+      let format = this.metadata.format;
+      if (!format) {
+        // format is missing when we load Kepler.gl examples
+        if (Array.isArray(data.rows?.[0]) || typeof data.rows?.[0] === 'object') {
+          format = DATASET_FORMATS.row;
+        } else if (data.rows?.type === 'FeatureCollection') {
+          format = DATASET_FORMATS.geojson;
+        } else if (isArrowVector(data.cols?.[0])) {
+          format = DATASET_FORMATS.arrow;
+        }
+      }
 
-      // TODO if format is an arrow table then just use the original one, instead of the new table from the query?
+      const hasSavedGeoJsonRows = format === DATASET_FORMATS.geojson && Array.isArray(data.rows);
+      let importDetails: ImportDataToDuckResult | undefined;
+      if (data.duckdbTableName) {
+        importDetails = {useNewFields: true};
+      } else if (format === DATASET_FORMATS.row || hasSavedGeoJsonRows) {
+        await this.importRowData({data, db, c}, hasSavedGeoJsonRows);
+      } else if (format === DATASET_FORMATS.geojson) {
+        importDetails = await this.importGeoJsonData({data, db, c});
+      } else if (format === DATASET_FORMATS.arrow) {
+        importDetails = await this.importArrowData({data, db, c});
+      } else {
+        console.error('Unrecognized format', format);
+      }
 
-      restoreGeoarrowMetadata(arrowResult, geoarrowMetadata);
+      let fields: Field[] = [];
+      let cols: arrow.Vector[] = [];
 
-      fields = useNewFields
-        ? arrowSchemaToFields(arrowResult, tableDuckDBTypes)
-        : data.fields ?? arrowSchemaToFields(arrowResult, tableDuckDBTypes);
-      cols = [...Array(arrowResult.numCols).keys()]
-        .map(i => arrowResult.getChildAt(i))
-        .filter(col => col) as arrow.Vector[];
-    } catch (error) {
-      console.error('DuckDB table: createTableAndGetArrow', error);
-      throw error;
+      try {
+        const {geoarrowMetadata = {}, useNewFields = false} = importDetails || {};
+
+        const duckDbColumns = await getDuckDBColumnTypes(c, tableName);
+        const tableDuckDBTypes = getDuckDBColumnTypesMap(duckDbColumns);
+        const adjustedQuery = castDuckDBTypesForKepler(tableName, duckDbColumns);
+        const arrowResult = await c.query(adjustedQuery);
+        setGeoArrowWKBExtension(arrowResult, duckDbColumns);
+
+        // TODO if format is an arrow table then just use the original one, instead of the new table from the query?
+
+        restoreGeoarrowMetadata(arrowResult, geoarrowMetadata);
+
+        const compactedResult = compactArrowTable(arrowResult);
+
+        fields = useNewFields
+          ? arrowSchemaToFields(compactedResult, tableDuckDBTypes)
+          : data.fields ?? arrowSchemaToFields(compactedResult, tableDuckDBTypes);
+        if (hasSavedGeoJsonRows && !data.duckdbTableName) {
+          fields = fields.map((field, index) =>
+            field.type === ALL_FIELD_TYPES.geojson && tableDuckDBTypes[field.name] === 'GEOMETRY'
+              ? {
+                  ...field,
+                  type: ALL_FIELD_TYPES.geoarrow,
+                  analyzerType: 'GEOMETRY',
+                  duckDBColumnType: tableDuckDBTypes[field.name],
+                  metadata: compactedResult.schema.fields[index].metadata
+                }
+              : field
+          );
+        }
+        cols = [...Array(compactedResult.numCols).keys()]
+          .map(i => compactedResult.getChildAt(i))
+          .filter(col => col) as arrow.Vector[];
+      } catch (error) {
+        console.error('DuckDB table: createTableAndGetArrow', error);
+        throw error;
+      }
+
+      return {fields, cols};
+    } finally {
+      await c.close();
     }
-
-    await c.close();
-
-    return {fields, cols};
   }
 
   async importData({data}: {data: ProcessorResult}): Promise<void> {
@@ -291,22 +402,50 @@ export class KeplerGlDuckDbTable extends KeplerTable {
     return super.update({cols, rows: [], fields: []});
   }
 
+  /**
+   * DuckDB's Arrow view is a query snapshot. Mutating it without SQL INSERT
+   * would desync the WASM table, so row edits stay a warned no-op.
+   */
+  appendRows(_rows: any[][]): boolean {
+    warnDuckDbRowEdits('appendRows');
+    return false;
+  }
+
+  upsertRows(_rows: any[][], _keyField: string): boolean {
+    warnDuckDbRowEdits('upsertRows');
+    return false;
+  }
+
+  removeRows(_indexes: number[]): boolean {
+    warnDuckDbRowEdits('removeRows');
+    return false;
+  }
+
   static getFileProcessor = function (data: any, inputFormat?: string) {
     let processor;
     let format;
+    const geojsonData = getGeoJsonFromLoaderResult(data);
     if (inputFormat === DATASET_FORMATS.arrow || isArrowData(data)) {
       format = DATASET_FORMATS.arrow;
       processor = processArrowBatches;
     } else if (inputFormat === DATASET_FORMATS.keplergl || isKeplerGlMap(data)) {
       format = DATASET_FORMATS.keplergl;
       processor = processKeplerglJSONforDuckDb;
+    } else if (inputFormat === DATASET_FORMATS.geojson || geojsonData) {
+      format = DATASET_FORMATS.geojson;
+      processor = (raw: unknown) => processGeojson(getGeoJsonFromLoaderResult(raw) ?? raw);
     } else if (inputFormat === DATASET_FORMATS.row || isRowObject(data)) {
       // csv file goes here
       format = DATASET_FORMATS.row;
       processor = processCsvRowObject; // directly import json object into duckdb-wasm
-    } else if (inputFormat === DATASET_FORMATS.geojson || isGeoJson(data)) {
-      format = DATASET_FORMATS.geojson;
-      processor = processGeojson;
+    } else if (
+      data &&
+      typeof data === 'object' &&
+      (data.shape === 'object-row-table' || data.shape === 'row-table') &&
+      Array.isArray(data.data)
+    ) {
+      format = DATASET_FORMATS.row;
+      processor = () => processCsvRowObject(data.data);
     }
     return {processor, format};
   };

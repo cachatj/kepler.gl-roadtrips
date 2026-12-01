@@ -2,16 +2,25 @@
 // Copyright contributors to the kepler.gl project
 
 import * as arrow from 'apache-arrow';
-import {getDistanceScales} from 'viewport-mercator-project';
-import {DataContainerInterface, ArrowDataContainer, isArrowTable} from '@kepler.gl/utils';
-import {notNullorUndefined} from '@kepler.gl/common-utils';
-import uniq from 'lodash/uniq';
+import {getDistanceScales, zoomToScale} from '@math.gl/web-mercator';
+import {
+  DataContainerInterface,
+  ArrowDataContainer,
+  isArrowTable,
+  getFormatter
+} from '@kepler.gl/utils';
+import {notNullorUndefined, toArray} from '@kepler.gl/common-utils';
+import {ALL_FIELD_TYPES, TOOLTIP_FORMATS, TOOLTIP_KEY} from '@kepler.gl/constants';
+import uniq from 'es-toolkit/compat/uniq';
+import {max} from 'd3-array';
 
 export const defaultPadding = 20;
 
-export function getTextOffsetByRadius(radiusScale, getRadius, mapState) {
+export function getTextOffsetByRadius(radiusScale, getRadius, mapState, radiusMaxPixels?: number) {
   return textLabel => {
     const distanceScale = getDistanceScales(mapState);
+    const scale = mapState.scale ?? zoomToScale(mapState.zoom);
+    const pixelsPerMeter = distanceScale.unitsPerMeter[0] * scale;
     const xMult = textLabel.anchor === 'middle' ? 0 : textLabel.anchor === 'start' ? 1 : -1;
     const yMult = textLabel.alignment === 'center' ? 0 : textLabel.alignment === 'bottom' ? 1 : -1;
 
@@ -22,25 +31,67 @@ export function getTextOffsetByRadius(radiusScale, getRadius, mapState) {
         ? textLabel.size
         : textLabel.size;
 
-    const pixelRadius = radiusScale * distanceScale.pixelsPerMeter[0];
-    const padding = defaultPadding;
+    const pixelRadius = radiusScale * pixelsPerMeter;
+    const scaleRadius =
+      radiusMaxPixels === undefined
+        ? radius => radius * pixelRadius
+        : radius => Math.min(radius * pixelRadius, radiusMaxPixels);
+    const offsetByRadius = radius => {
+      const offset = scaleRadius(radius) + defaultPadding;
+      return [xMult * offset, yMult * (offset + sizeOffset)];
+    };
 
     return typeof getRadius === 'function'
-      ? d => [
-          xMult * (getRadius(d) * pixelRadius + padding),
-          yMult * (getRadius(d) * pixelRadius + padding + sizeOffset)
-        ]
-      : [
-          xMult * (getRadius * pixelRadius + padding),
-          yMult * (getRadius * pixelRadius + padding + sizeOffset)
-        ];
+      ? d => offsetByRadius(getRadius(d))
+      : offsetByRadius(getRadius);
   };
 }
 
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
 export const textLabelAccessor = textLabel => dc => d => {
-  const val = textLabel.field.valueAccessor(d);
+  const {field} = textLabel;
+  if (field.type === ALL_FIELD_TYPES.timestamp) {
+    return getSingleTextLabelValue(textLabel, d);
+  }
+  const val = field.valueAccessor(d);
   return notNullorUndefined(val) ? String(val) : '';
+};
+
+/**
+ * Timestamp value accessors return unix milliseconds, so a timestamp label without a
+ * display format falls back to the date time format tooltips use for timestamps by default.
+ */
+const getTextLabelFormat = (field: any, format?: string): string | undefined => {
+  const labelFormat = field.displayFormat ?? format;
+  if (!labelFormat && field.type === ALL_FIELD_TYPES.timestamp) {
+    return TOOLTIP_FORMATS.DATE_TIME_L_LTS[TOOLTIP_KEY];
+  }
+  return labelFormat;
+};
+
+export const getSingleTextLabelValue = (
+  {field, format}: {field: any; format?: string},
+  datum: {index: number} | any[] | null
+): string => {
+  const fmt = getFormatter(getTextLabelFormat(field, format), field);
+  const val = datum ? field.valueAccessor(datum, true) : null;
+  return (notNullorUndefined(val) ? fmt(val) : null) ?? '';
+};
+
+export const getMultiTextLabelValue = (
+  textLabelField: {field: any; format?: string}[],
+  datum: {index: number} | any[] | null
+): string => {
+  const labelValuePairs = toArray(textLabelField).map(fieldNFormat => {
+    const fnf = Array.isArray(fieldNFormat.field) ? fieldNFormat.field[0] : fieldNFormat;
+    const strVal = getSingleTextLabelValue(fnf, datum);
+    return [fnf?.field.displayName, strVal] as [string, string];
+  });
+  const maxLabelLen = max(labelValuePairs, ([v]) => v.length) ?? 0;
+  const maxValLen = max(labelValuePairs, ([, v]) => v.length) ?? 0;
+  return labelValuePairs
+    .map(([label, val]) => `${label.padEnd(maxLabelLen)} ${val.padStart(maxValLen)}`)
+    .join('\n');
 };
 
 export const formatTextLabelData = ({
@@ -49,7 +100,8 @@ export const formatTextLabelData = ({
   oldLayerData,
   data,
   dataContainer,
-  filteredIndex
+  filteredIndex,
+  textLabelAccessor: customTextLabelAccessor
 }: {
   textLabel: any;
   triggerChanged?: boolean | {[key: string]: boolean};
@@ -57,6 +109,7 @@ export const formatTextLabelData = ({
   data: any;
   dataContainer: DataContainerInterface;
   filteredIndex?: Uint8ClampedArray | null;
+  textLabelAccessor?: (tl: any) => (dc: DataContainerInterface) => (d: any) => string;
 }) => {
   return textLabel.map((tl, i) => {
     if (!tl.field) {
@@ -67,12 +120,14 @@ export const formatTextLabelData = ({
       };
     }
 
-    const getTextAccessor: (d: {index: number}) => string = textLabelAccessor(tl)(dataContainer);
+    const accessor = customTextLabelAccessor || textLabelAccessor;
+    const getTextAccessor: (d: {index: number}) => string = accessor(tl)(dataContainer);
     let characterSet;
     let getText: typeof getTextAccessor | arrow.Vector = getTextAccessor;
 
     let rebuildArrowTextVector = true;
     if (
+      !triggerChanged?.['getData'] &&
       !triggerChanged?.[`getLabelCharacterSet-${i}`] &&
       oldLayerData &&
       oldLayerData.textLabels &&
@@ -164,3 +219,21 @@ export const getArrowTextVector = (
 
   return new arrow.Vector(input);
 };
+
+/**
+ * deck.gl layer id for one text label. A repeated field name gets the label
+ * index so CollisionTextLayer's -background and -characters sublayers stay unique.
+ */
+export function textLabelDeckLayerId(
+  layerId: string,
+  textLabel: {field?: {name?: string} | null}[],
+  index: number,
+  collisionEnabled: boolean
+): string {
+  const fieldName = textLabel[index]?.field?.name;
+  const duplicateFieldName =
+    Boolean(fieldName) && textLabel.filter(label => label.field?.name === fieldName).length > 1;
+  return `${layerId}-label-${fieldName}${duplicateFieldName ? `-${index}` : ''}${
+    collisionEnabled ? '-collision' : ''
+  }`;
+}

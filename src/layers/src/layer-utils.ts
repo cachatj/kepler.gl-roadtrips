@@ -3,7 +3,7 @@
 
 import * as arrow from 'apache-arrow';
 import {Feature, BBox} from 'geojson';
-import {getGeoMetadata} from '@loaders.gl/gis';
+import {getGeoMetadata} from '@loaders.gl/geoarrow';
 
 import {GEOARROW_EXTENSIONS, GEOARROW_METADATA_KEY} from '@kepler.gl/constants';
 import {KeplerTable} from '@kepler.gl/table';
@@ -16,31 +16,39 @@ import {
   LayerColumns,
   RGBColor
 } from '@kepler.gl/types';
-import {DataContainerInterface, ArrowDataContainer} from '@kepler.gl/utils';
+import {
+  DataContainerInterface,
+  ArrowDataContainer,
+  convertStructToFixedSizeList
+} from '@kepler.gl/utils';
 import {
   getBinaryGeometriesFromArrow,
-  parseGeometryFromArrow,
   BinaryGeometriesFromArrowOptions,
-  updateBoundsFromGeoArrowSamples
-} from '@loaders.gl/arrow';
-
-import {WKBLoader} from '@loaders.gl/wkt';
+  BinaryDataFromGeoArrow
+} from '@loaders.gl/gis';
+import {updateBoundsFromGeoArrowSamples} from '@loaders.gl/geoarrow';
 import {geojsonToBinary} from '@loaders.gl/gis';
 import {
-  BinaryFeatureCollection,
   Geometry,
   BinaryPointFeature,
   BinaryLineFeature,
   BinaryPolygonFeature
 } from '@loaders.gl/schema';
 
-import {DeckGlGeoTypes, GeojsonDataMaps} from './geojson-layer/geojson-utils';
+import {
+  DeckGlGeoTypes,
+  GeojsonDataMaps,
+  getCentroidFromGeometry,
+  parseGeoJsonRawFeature
+} from './geojson-layer/geojson-utils';
 
 export type FindDefaultLayerProps = {
   label: string;
   color?: RGBColor;
   isVisible?: boolean;
   columns?: Record<string, LayerColumn>;
+  columnMode?: string;
+  visConfig?: Record<string, any>;
 };
 
 export type FindDefaultLayerPropsReturnValue = {
@@ -88,7 +96,7 @@ function getBinaryGeometriesFromWKBArrow(
   geoColumn: arrow.Vector,
   options: {chunkIndex?: number; chunkOffset?: number}
 ): GeojsonLayerMetaProps {
-  const dataToFeature: BinaryFeatureCollection[] = [];
+  const centroids: Array<number[] | null> = [];
   const featureTypes: GeojsonLayerMetaProps['featureTypes'] = {
     point: false,
     line: false,
@@ -103,81 +111,118 @@ function getBinaryGeometriesFromWKBArrow(
   let featureIndex = globalFeatureIdOffset;
   let bounds: [number, number, number, number] = [Infinity, Infinity, -Infinity, -Infinity];
 
+  const geojsonFeatures: Feature[] = [];
+  const addGeometry = (geometry: Geometry, index: number) => {
+    if (geometry.type === 'GeometryCollection') {
+      geometry.geometries.forEach(child => addGeometry(child, index));
+    } else {
+      geojsonFeatures.push({type: 'Feature', geometry, properties: {index}});
+      featureTypes.polygon ||= geometry.type === 'Polygon' || geometry.type === 'MultiPolygon';
+      featureTypes.point ||= geometry.type === 'Point' || geometry.type === 'MultiPoint';
+      featureTypes.line ||= geometry.type === 'LineString' || geometry.type === 'MultiLineString';
+    }
+  };
   chunks.forEach(chunk => {
-    const geojsonFeatures: Feature[] = [];
     for (let i = 0; i < chunk.length; ++i) {
       // ignore features without any geometry
       if (chunk.valueOffsets[i + 1] - chunk.valueOffsets[i] > 0) {
         const valuesSlice = chunk.values.slice(chunk.valueOffsets[i], chunk.valueOffsets[i + 1]);
 
-        const geometry = WKBLoader?.parseSync?.(valuesSlice.buffer, {
-          wkb: {shape: 'geojson-geometry'}
-        }) as Geometry;
-        const feature: Feature = {
-          type: 'Feature',
-          geometry,
-          properties: {index: featureIndex}
-        };
-        geojsonFeatures.push(feature);
-
-        const {type} = geometry;
-        featureTypes.polygon = type === 'Polygon' || type === 'MultiPolygon';
-        featureTypes.point = type === 'Point' || type === 'MultiPoint';
-        featureTypes.line = type === 'LineString' || type === 'MultiLineString';
+        const geometry = parseGeoJsonRawFeature(valuesSlice)?.geometry;
+        if (geometry) addGeometry(geometry, featureIndex);
+        centroids.push(geometry ? getCentroidFromGeometry(geometry) : null);
+      } else {
+        centroids.push(null);
       }
 
       featureIndex++;
     }
+  });
 
-    const geojsonToBinaryOptions = {
-      triangulate: true,
-      fixRingWinding: true
-    };
-    const binaryFeatures = geojsonToBinary(geojsonFeatures, geojsonToBinaryOptions);
+  // One BinaryFeatureCollection for the whole column. A collection per Arrow
+  // chunk becomes one GeoJsonLayer (with fill/stroke/point sublayers) each, and
+  // parquet/DuckDB files easily exceed deck.gl's 255 pickable-layer cap.
+  const geojsonToBinaryOptions = {
+    triangulate: true,
+    fixRingWinding: true
+  };
+  const binaryFeatures = geojsonToBinary(geojsonFeatures, geojsonToBinaryOptions);
 
-    // Need to update globalFeatureIds, to take into account previous batches,
-    // as geojsonToBinary doesn't have such option.
-    const featureTypesArr = ['points', 'lines', 'polygons'];
-    featureTypesArr.forEach(prop => {
-      const features = binaryFeatures[prop] as
-        | BinaryPointFeature
-        | BinaryLineFeature
-        | BinaryPolygonFeature;
-      if (features) {
-        bounds = updateBoundsFromGeoArrowSamples(
-          features.positions.value as Float64Array,
-          features.positions.size,
-          bounds
-        );
+  const featureTypesArr = ['points', 'lines', 'polygons'];
+  featureTypesArr.forEach(prop => {
+    const features = binaryFeatures[prop] as
+      | BinaryPointFeature
+      | BinaryLineFeature
+      | BinaryPolygonFeature;
+    if (features) {
+      bounds = updateBoundsFromGeoArrowSamples(
+        features.positions.value as Float64Array,
+        features.positions.size,
+        bounds
+      );
 
-        const {globalFeatureIds, numericProps} = features;
-        const {index} = numericProps;
-        const len = globalFeatureIds.value.length;
-        for (let i = 0; i < len; ++i) {
-          globalFeatureIds.value[i] = index.value[i];
-        }
+      const {globalFeatureIds, numericProps} = features;
+      const {index} = numericProps;
+      const len = globalFeatureIds.value.length;
+      for (let i = 0; i < len; ++i) {
+        globalFeatureIds.value[i] = index.value[i];
       }
-    });
-
-    dataToFeature.push(binaryFeatures);
+    }
   });
 
   return {
-    dataToFeature: dataToFeature,
+    dataToFeature: [binaryFeatures],
     featureTypes: featureTypes,
     bounds,
-    fixedRadius: false
+    fixedRadius: false,
+    centroids
   };
 }
 
+/** Restore empty native GeoArrow rows omitted from loaders.gl's compact centers. */
+function alignGeoArrowCentroids(
+  {
+    binaryGeometries,
+    meanCenters
+  }: Pick<BinaryDataFromGeoArrow, 'binaryGeometries'> & {
+    meanCenters?: Array<number[] | null>;
+  },
+  rowCount: number,
+  rowOffset: number
+): Array<number[] | null> | undefined {
+  // The common, fully populated case needs no extra allocation or vertex scan.
+  if (!meanCenters || meanCenters.length === rowCount) return meanCenters;
+
+  const centroids: Array<number[] | null> = new Array(rowCount).fill(null);
+  let centerIndex = 0;
+  for (const batch of binaryGeometries) {
+    // Match the geometry order used by loaders.gl's center calculation.
+    const geometry = [batch.points, batch.lines, batch.polygons].find(
+      part => part && part.positions.value.length > 0
+    );
+    if (!geometry) continue;
+    let previousId: number | undefined;
+    for (const rowId of geometry.globalFeatureIds.value) {
+      if (rowId !== previousId) {
+        centroids[rowId - rowOffset] = meanCenters[centerIndex++];
+        previousId = rowId;
+      }
+    }
+  }
+  return centroids;
+}
+
 export function getGeojsonLayerMetaFromArrow({
+  dataContainer,
   geoColumn,
   geoField,
+  columnIndex,
   chunkIndex
 }: {
   dataContainer: DataContainerInterface;
   geoColumn: arrow.Vector;
   geoField: ProtoDatasetField;
+  columnIndex: number;
   chunkIndex?: number;
 }): GeojsonLayerMetaProps {
   const encoding = geoField?.metadata?.get(GEOARROW_METADATA_KEY);
@@ -185,16 +230,56 @@ export function getGeojsonLayerMetaFromArrow({
     ...(chunkIndex !== undefined && chunkIndex >= 0
       ? {
           chunkIndex,
-          chunkOffset: geoColumn.data[0].length * chunkIndex
+          chunkOffset: geoColumn.data
+            .slice(0, chunkIndex)
+            .reduce((offset, chunk) => offset + chunk.length, 0)
         }
       : {}),
     triangulate: true,
     calculateMeanCenters: true
   };
 
+  const rowCount =
+    options.chunkIndex === undefined ? geoColumn.length : geoColumn.data[options.chunkIndex].length;
+  const cached =
+    dataContainer instanceof ArrowDataContainer
+      ? dataContainer.getGeoArrowBinaryData(columnIndex, chunkIndex)
+      : undefined;
+  if (cached) {
+    return {
+      dataToFeature: cached.binaryGeometries,
+      featureTypes: cached.featureTypes,
+      bounds: cached.bounds,
+      fixedRadius: false,
+      centroids: alignGeoArrowCentroids(cached, rowCount, options.chunkOffset || 0)
+    };
+  }
+
   // getBinaryGeometriesFromArrow doesn't support geoarrow.wkb
   if (encoding === GEOARROW_EXTENSIONS.WKB) {
     return getBinaryGeometriesFromWKBArrow(geoColumn, options);
+  }
+
+  if (encoding === GEOARROW_EXTENSIONS.POINT) {
+    const chunks =
+      options.chunkIndex === undefined ? geoColumn.data : [geoColumn.data[options.chunkIndex]];
+    geoColumn = arrow.makeVector(
+      chunks.map(chunk => {
+        const normalized = convertStructToFixedSizeList(chunk);
+        // Interleaved chunks may belong to DuckDB's Arrow runtime. Wrap them
+        // locally for makeVector's instanceof check, retaining their buffers.
+        return new arrow.Data(
+          normalized.type,
+          normalized.offset,
+          normalized.length,
+          normalized.nullCount,
+          normalized.buffers,
+          normalized.children,
+          normalized.dictionary
+        );
+      })
+    );
+    if (options.chunkIndex !== undefined) options.chunkIndex = 0;
   }
 
   // create binary data from arrow data for GeoJsonLayer
@@ -213,7 +298,11 @@ export function getGeojsonLayerMetaFromArrow({
     featureTypes,
     bounds,
     fixedRadius,
-    centroids: meanCenters
+    centroids: alignGeoArrowCentroids(
+      {binaryGeometries, meanCenters},
+      rowCount,
+      options.chunkOffset || 0
+    )
   };
 }
 
@@ -243,7 +332,7 @@ export function getHoveredObjectFromArrow(
     const field = fieldAccessor(dataContainer);
     const encoding = field?.metadata?.get(GEOARROW_METADATA_KEY);
 
-    const hoveredFeature = parseGeometryFromArrow(rawGeometry, encoding);
+    const hoveredFeature = parseGeoJsonRawFeature(rawGeometry, encoding)?.geometry;
 
     const properties = dataContainer.rowAsArray(objectInfo.index).reduce((prev, cur, i) => {
       const fieldName = dataContainer?.getField?.(i).name;
@@ -292,9 +381,41 @@ export function getGeoArrowPointFields(fields: Field[]): Field[] {
 }
 
 /**
+ * Reads lng/lat from a GeoArrow point cell. Arrow may return a FixedSizeList
+ * (with .get), a typed array, a plain [lng, lat] array, or a {x,y} struct.
+ */
+export function getGeoArrowPointCoords(row: any): [number, number, number] {
+  if (row == null) {
+    return [NaN, NaN, 0];
+  }
+  if (typeof row.get === 'function') {
+    const x = row.get(0) ?? row.get('x') ?? row.get('lng') ?? row.get('lon');
+    const y = row.get(1) ?? row.get('y') ?? row.get('lat');
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      return [Number(x), Number(y), 0];
+    }
+  }
+  if (typeof row.toArray === 'function') {
+    const arr = row.toArray();
+    return [Number(arr[0]), Number(arr[1]), 0];
+  }
+  if (Array.isArray(row) || ArrayBuffer.isView(row)) {
+    return [Number(row[0]), Number(row[1]), 0];
+  }
+  if (typeof row === 'object') {
+    const x = row.x ?? row.lng ?? row.lon;
+    const y = row.y ?? row.lat;
+    if (x !== undefined && y !== undefined) {
+      return [Number(x), Number(y), 0];
+    }
+  }
+  return [NaN, NaN, 0];
+}
+
+/**
  * Builds an arrow vector compatible with ARROW:extension:name geoarrow.point.
- * @param getPosition Position accessor.
- * @param numElements Number of elements in the vector.
+ * @param dataContainer Arrow data whose record-batch boundaries must be preserved.
+ * @param getPosition Position accessor using global row indices.
  * @returns An arrow vector compatible with ARROW:extension:name geoarrow.point.
  */
 export function createGeoArrowPointVector(
@@ -306,7 +427,6 @@ export function createGeoArrowPointVector(
   // in a correct arrow format, as this approach seems too excessive for just a simple interleaved buffer.
 
   const numElements = dataContainer.numRows();
-  const table = dataContainer.getTable();
 
   const numCoords = numElements > 0 ? getPosition({index: 0}).length : 2;
   const precision = 2;
@@ -320,21 +440,19 @@ export function createGeoArrowPointVector(
   const fixedSizeListBuilder = new arrow.FixedSizeListBuilder({type: fixedSizeList});
   fixedSizeListBuilder.addChild(floatBuilder);
 
-  const assembledBatches: arrow.Data[] = [];
+  // Coordinate chunks must match the table, including during progressive loads.
+  // Completed imports compact the table itself to limit pickable sublayers.
   const indexData = {index: 0};
-  for (let batchIndex = 0; batchIndex < table.batches.length; ++batchIndex) {
-    const numRowsInBatch = table.batches[batchIndex].numRows;
-
-    for (let i = 0; i < numRowsInBatch; ++i) {
-      const pos = getPosition(indexData);
-      fixedSizeListBuilder.append(pos);
-
-      ++indexData.index;
+  const chunks = dataContainer.getTable().batches.map(batch => {
+    for (let i = 0; i < batch.numRows; ++i) {
+      fixedSizeListBuilder.append(getPosition(indexData));
+      indexData.index++;
     }
-    assembledBatches.push(fixedSizeListBuilder.flush());
-  }
+    return fixedSizeListBuilder.flush();
+  });
 
-  return arrow.makeVector(assembledBatches);
+  // A table without batches still needs typed Data to construct an empty vector.
+  return arrow.makeVector(chunks.length ? chunks : [fixedSizeListBuilder.flush()]);
 }
 
 /**
@@ -381,7 +499,7 @@ export function getNeighbors(
 
   let neighborIndices = dataContainer.valueAt(index, neighborsField.fieldIdx);
   // In case of arrow column with an array of indices.
-  if (neighborIndices.toArray) {
+  if (neighborIndices?.toArray) {
     neighborIndices = Array.from(neighborIndices.toArray());
   }
   if (!Array.isArray(neighborIndices)) return [];
@@ -410,12 +528,7 @@ export function getBoundsFromArrowMetadata(
     const field = dataContainer.getField(layerColumn.fieldIdx);
     const table = dataContainer.getTable();
 
-    const geoMetadata = getGeoMetadata({
-      metadata: {
-        // @ts-expect-error
-        geo: table.schema.metadata.get('geo')
-      }
-    });
+    const geoMetadata = getGeoMetadata(table.schema.metadata as Map<string, string>);
 
     if (geoMetadata) {
       const fieldMetadata = geoMetadata.columns[field.name];

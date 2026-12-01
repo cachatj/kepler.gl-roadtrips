@@ -32,7 +32,7 @@ const LoadDataFooterContainer = styled.div.attrs({
   display: flex;
   justify-content: space-between;
   padding: 21px 21px 0px 72px;
-  margin: 24px -72px 0;
+  margin: 0 -72px 0;
   align-items: center;
 `;
 
@@ -55,6 +55,11 @@ type ThemeProps = {
   theme: any;
 };
 
+const ButtonRow = styled.div`
+  display: flex;
+  align-items: center;
+`;
+
 const LoadDataFooter = ({
   disabled,
   intl,
@@ -67,7 +72,7 @@ const LoadDataFooter = ({
 }: LoadDataFooterProps & WrappedComponentProps & ThemeProps) => {
   return (
     <LoadDataFooterContainer>
-      <div>
+      <ButtonRow>
         {prependText}
         <AddDataButton
           disabled={disabled}
@@ -86,7 +91,7 @@ const LoadDataFooter = ({
               })}
         </AddDataButton>
         {errorText && <ErrorContainer>{errorText}</ErrorContainer>}
-      </div>
+      </ButtonRow>
     </LoadDataFooterContainer>
   );
 };

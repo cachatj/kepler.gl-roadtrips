@@ -29,9 +29,11 @@ const inputCss = css`
     pointer-events: none;
   }
 `;
-const StyledLegend = styled.div<{disableEdit: boolean; isExpanded?: boolean}>`
+export const StyledLegend = styled.div<{$disableEdit: boolean; $isExpanded?: boolean}>`
   ${props => props.theme.sidePanelScrollBar};
-  ${props => (props.isExpanded ? '' : `max-height: 156px;`)};
+  max-height: ${props => (props.$isExpanded ? 'none' : '156px')};
+  box-sizing: border-box;
+  width: 100%;
   overflow-y: auto;
   overflow-x: hidden;
   margin-bottom: ${GAP}px;
@@ -39,7 +41,32 @@ const StyledLegend = styled.div<{disableEdit: boolean; isExpanded?: boolean}>`
   grid-row-gap: ${GAP}px;
   padding: 2px 0;
 
-  ${props => (props.disableEdit ? inputCss : '')}
+  ${props => (props.$disableEdit ? inputCss : '')}
+`;
+
+const StyledHorizontalLegend = styled.div`
+  padding: 2px 0;
+`;
+
+const StyledColorRamp = styled.div`
+  display: flex;
+  height: 12px;
+  width: 100%;
+  overflow: hidden;
+`;
+
+const StyledRampSegment = styled.div<{$color: string}>`
+  flex: 1;
+  background-color: ${props => props.$color};
+`;
+
+const StyledRampLabels = styled.div`
+  display: flex;
+  justify-content: space-between;
+  margin-top: 2px;
+  font-size: 9.5px;
+  line-height: 12px;
+  color: ${props => props.theme.textColor};
 `;
 
 const StyledLegendRow = styled.div`
@@ -47,6 +74,24 @@ const StyledLegendRow = styled.div`
   align-items: center;
   height: 20px;
   min-width: 0;
+
+  .legend-row-reset {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  &:hover .legend-row-reset,
+  &:focus-within .legend-row-reset {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  @media (hover: none), (pointer: coarse) {
+    .legend-row-reset {
+      opacity: 1;
+      pointer-events: auto;
+    }
+  }
 `;
 
 export function ResetColorLabelFactory() {
@@ -75,7 +120,7 @@ const StyleInlineInput = styled(InlineInput)`
   text-overflow: ellipsis;
   white-space: nowrap;
   margin: 0 ${GAP}px;
-  :hover {
+  &:hover {
     height: ${ROW_H}px;
   }
 `;
@@ -177,7 +222,22 @@ export function LegendRowFactory(
         ) : (
           <StyledLabel>{value}</StyledLabel>
         )}
-        {onResetLabel ? <ResetColorLabel onClick={onReset} height="16px" /> : null}
+        {onResetLabel ? (
+          <ResetColorLabel
+            className="legend-row-reset"
+            role="button"
+            aria-label="Reset label"
+            tabIndex={0}
+            onClick={onReset}
+            onKeyDown={event => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                onReset();
+              }
+            }}
+            height="16px"
+          />
+        ) : null}
       </StyledLegendRow>
     );
   };
@@ -301,6 +361,8 @@ export type ColorLegendProps = {
   isFixed?: boolean;
   isExpanded?: boolean;
   onUpdateColorLegend?: (colorLegends: {[key: HexColor]: string}) => void;
+  endpointLabels?: {min: string; max: string};
+  orientation?: 'vertical' | 'horizontal';
 };
 
 export type Legend = {
@@ -323,7 +385,9 @@ function ColorLegendFactory(LegendRow: ReturnType<typeof LegendRowFactory>) {
     mapState,
     onUpdateColorLegend,
     displayLabel = true,
-    disableEdit = false
+    disableEdit = false,
+    endpointLabels,
+    orientation = 'vertical'
   }) => {
     const {colorLegends} = range || {};
 
@@ -363,22 +427,54 @@ function ColorLegendFactory(LegendRow: ReturnType<typeof LegendRowFactory>) {
       [onUpdateColorLegend, colorLegends]
     );
 
+    if (orientation === 'horizontal') {
+      return (
+        <StyledHorizontalLegend className="styled-color-legend legend--color-ramp">
+          <StyledColorRamp>
+            {legends.map((legend, i) => (
+              <StyledRampSegment
+                key={`${legend.data}-${i}`}
+                className="legend--color-ramp__segment"
+                $color={legend.data}
+              />
+            ))}
+          </StyledColorRamp>
+          {endpointLabels ? (
+            <StyledRampLabels className="legend--color-ramp__labels">
+              <span className="legend--color-ramp__min">{endpointLabels.min}</span>
+              <span className="legend--color-ramp__max">{endpointLabels.max}</span>
+            </StyledRampLabels>
+          ) : null}
+        </StyledHorizontalLegend>
+      );
+    }
+
     return (
       <StyledLegend
         className="styled-color-legend"
-        disableEdit={disableEdit}
-        isExpanded={isExpanded}
+        $disableEdit={disableEdit}
+        $isExpanded={isExpanded}
       >
-        {legends.map((legend, i) => (
-          <LegendRow
-            key={`${legend.data}-${i}`}
-            label={legend.label}
-            displayLabel={displayLabel}
-            color={legend.data}
-            onUpdateLabel={!disableEdit ? onUpdateLabel : undefined}
-            onResetLabel={legend.override && !disableEdit ? onResetLabel : undefined}
-          />
-        ))}
+        {legends.map((legend, i) => {
+          const endpointLabel =
+            endpointLabels && legends.length
+              ? i === 0
+                ? endpointLabels.min
+                : i === legends.length - 1
+                ? endpointLabels.max
+                : ''
+              : undefined;
+          return (
+            <LegendRow
+              key={`${legend.data}-${i}`}
+              label={endpointLabel !== undefined ? endpointLabel : legend.label}
+              displayLabel={displayLabel}
+              color={legend.data}
+              onUpdateLabel={!disableEdit ? onUpdateLabel : undefined}
+              onResetLabel={legend.override && !disableEdit ? onResetLabel : undefined}
+            />
+          );
+        })}
       </StyledLegend>
     );
   };

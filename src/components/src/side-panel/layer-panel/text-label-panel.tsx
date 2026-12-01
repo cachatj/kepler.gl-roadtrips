@@ -3,7 +3,7 @@
 
 import {ColorRange} from '@kepler.gl/types';
 import {FormattedMessage} from '@kepler.gl/localization';
-import React, {Component} from 'react';
+import React, {PureComponent} from 'react';
 import styled from 'styled-components';
 
 import {Add} from '../../common/icons';
@@ -22,7 +22,7 @@ import LayerConfigGroupFactory, {
   ConfigGroupCollapsibleHeader
 } from './layer-config-group';
 
-import {LAYER_TEXT_CONFIGS} from '@kepler.gl/constants';
+import {ALL_FIELD_TYPES, LAYER_TEXT_CONFIGS, DEFAULT_TEXT_LABEL} from '@kepler.gl/constants';
 import {Field, LayerTextLabel, RGBAColor, RGBColor} from '@kepler.gl/types';
 import FieldSelectorFactory from '../../common/field-selector';
 import ColorSelectorFactory from './color-selector';
@@ -37,6 +37,7 @@ const SwitchWrapper = styled.div`
 type TextLabelPanelProps = {
   id?: string;
   fields: Field[];
+  enableAngleField?: boolean;
   textLabel: LayerTextLabel[];
   updateLayerTextLabel: (idx: number | 'all', prop: string, value: any) => void;
 };
@@ -54,9 +55,14 @@ function TextLabelPanelFactory(
   FieldSelector: ReturnType<typeof FieldSelectorFactory>,
   ColorSelector: ReturnType<typeof ColorSelectorFactory>
 ): React.ComponentType<TextLabelPanelProps> {
-  class TextLabelPanel extends Component<TextLabelPanelProps> {
+  class TextLabelPanel extends PureComponent<TextLabelPanelProps> {
     render() {
-      const {updateLayerTextLabel, textLabel, fields} = this.props;
+      const {updateLayerTextLabel, textLabel, fields, enableAngleField} = this.props;
+      const angleFields = enableAngleField
+        ? fields.filter(
+            ({type}) => type === ALL_FIELD_TYPES.integer || type === ALL_FIELD_TYPES.real
+          )
+        : [];
       const currentFields = textLabel.map(tl => tl.field && tl.field.name).filter(d => Boolean(d));
 
       return (
@@ -70,8 +76,22 @@ function TextLabelPanelFactory(
             />
           </ConfigGroupCollapsibleHeader>
           <ConfigGroupCollapsibleContent>
+            <SidePanelSection>
+              <SwitchWrapper>
+                <PanelLabel>
+                  <FormattedMessage id="panel.text.collisionEnabled" />
+                </PanelLabel>
+                <Switch
+                  checked={Boolean(textLabel[0]?.collisionEnabled)}
+                  id={`${this.props.id}-textCollisionEnabled`}
+                  onChange={() =>
+                    updateLayerTextLabel('all', 'collisionEnabled', !textLabel[0]?.collisionEnabled)
+                  }
+                />
+              </SwitchWrapper>
+            </SidePanelSection>
             {textLabel.map((tl, idx) => (
-              <div key={tl.field ? tl.field.name : `null-${idx}`}>
+              <div key={`${tl.field ? tl.field.name : 'null'}-${idx}`}>
                 <PanelLabel>
                   <FormattedMessage id={'panel.text.labelWithId'} values={{labelId: idx + 1}} />
                 </PanelLabel>
@@ -84,6 +104,25 @@ function TextLabelPanelFactory(
                     erasable
                   />
                 </SidePanelSection>
+                {tl.field && angleFields.length > 0 ? (
+                  <SidePanelSection>
+                    <PanelLabel>
+                      <FormattedMessage id="panel.text.angleField" />
+                    </PanelLabel>
+                    <FieldSelector
+                      fields={angleFields}
+                      value={tl.angleField || 'placeholder.selectField'}
+                      onSelect={field =>
+                        updateLayerTextLabel(
+                          idx,
+                          'angleField',
+                          (field as Field | null)?.name ?? null
+                        )
+                      }
+                      erasable
+                    />
+                  </SidePanelSection>
+                ) : null}
                 <SidePanelSection>
                   <PanelLabel>
                     <FormattedMessage id="panel.text.fontSize" />
@@ -93,6 +132,17 @@ function TextLabelPanelFactory(
                     value1={tl.size}
                     isRanged={false}
                     onChange={v => updateLayerTextLabel(idx, 'size', v[1])}
+                  />
+                </SidePanelSection>
+                <SidePanelSection>
+                  <PanelLabel>
+                    <FormattedMessage id="panel.text.fontWeight" />
+                  </PanelLabel>
+                  <RangeSlider
+                    {...LAYER_TEXT_CONFIGS.fontWeight}
+                    value1={tl.weight ?? DEFAULT_TEXT_LABEL.weight}
+                    isRanged={false}
+                    onChange={v => updateLayerTextLabel(idx, 'weight', v[1])}
                   />
                 </SidePanelSection>
                 <SidePanelSection>
@@ -151,7 +201,7 @@ function TextLabelPanelFactory(
                   <ColorSelector
                     colorSets={[
                       {
-                        selectedColor: tl.backgroundColor,
+                        selectedColor: tl.backgroundColor ?? [0, 0, 0, 255],
                         setColor: v => updateLayerTextLabel(idx, 'backgroundColor', v)
                       }
                     ]}

@@ -2,7 +2,7 @@
 // Copyright contributors to the kepler.gl project
 
 import {bisectLeft, quantileSorted as d3Quantile, extent} from 'd3-array';
-import uniq from 'lodash/uniq';
+import uniq from 'es-toolkit/compat/uniq';
 import moment from 'moment';
 
 import {notNullorUndefined, toArray} from '@kepler.gl/common-utils';
@@ -27,6 +27,7 @@ import {isRgbColor, rgbToHex, hexToRgb} from './color-utils';
 import {DataContainerInterface} from './data-container-interface';
 import {formatNumber, isNumber, reverseFormatNumber, unique} from './data-utils';
 import {getTimeWidgetHintFormatter} from './filter-utils';
+import naturalBreaks from './jenks';
 import {isPlainObject} from './utils';
 
 export type ColorBreak = {
@@ -64,6 +65,31 @@ export function getQuantileDomain(
 }
 
 /**
+ * Return Jenks natural-break thresholds for an array of data.
+ * `k` is the number of color classes (range length).
+ */
+export function getJenksDomain(
+  data: any[],
+  valueAccessor: dataValueAccessor | undefined,
+  k: number
+): number[] {
+  const values =
+    typeof valueAccessor === 'function'
+      ? data.map(valueAccessor).filter(isNumber)
+      : data.filter(isNumber);
+
+  return naturalBreaks(values, k);
+}
+
+// Preserve lexical ordering for strings and mixed domains, but do not stringify
+// numeric categories before assigning sequential palette positions.
+function sortOrdinalValues<T>(values: T[]): T[] {
+  return values.every(value => typeof value === 'number' && !Number.isNaN(value))
+    ? values.sort((a, b) => Number(a) - Number(b))
+    : values.sort();
+}
+
+/**
  * return ordinal domain for a data container
  */
 export function getOrdinalDomain(
@@ -72,7 +98,7 @@ export function getOrdinalDomain(
 ): string[] {
   const values = dataContainer.mapIndex(valueAccessor);
 
-  return unique(values).filter(notNullorUndefined).sort();
+  return sortOrdinalValues(unique(values).filter(notNullorUndefined));
 }
 
 /**
@@ -226,7 +252,7 @@ function getScaleLabels(
   });
 }
 
-const customScaleLabelFormat = n => (n ? formatNumber(n, 'real') : 'no value');
+const customScaleLabelFormat = n => (n || n === 0 ? formatNumber(n, 'real') : 'no value');
 /**
  * Get linear / quant scale color breaks
  */
@@ -235,9 +261,9 @@ export function getQuantLegends(scale: D3ScaleFunction, labelFormat: LabelFormat
     return [];
   }
   const thresholdLabelFormat = (n, type) =>
-    n && labelFormat ? labelFormat(n) : n ? formatNumber(n, type) : 'no value';
+    n || n === 0 ? (labelFormat ? labelFormat(n) : formatNumber(n, type)) : 'no value';
   const labels =
-    scale.scaleType === 'threshold'
+    scale.scaleType === 'threshold' || scale.scaleType === SCALE_TYPES.jenks
       ? getThresholdLabels(scale, thresholdLabelFormat)
       : scale.scaleType === 'custom'
       ? getThresholdLabels(scale, customScaleLabelFormat)
@@ -246,7 +272,7 @@ export function getQuantLegends(scale: D3ScaleFunction, labelFormat: LabelFormat
   const data = scale.range();
 
   return labels.map((label, index) => ({
-    data: Array.isArray(data[index]) ? rgbToHex(data[index]) : data[index],
+    data: Array.isArray(data[index]) ? rgbToHex(data[index] as RGBColor) : data[index],
     ...label
   }));
 }
@@ -307,6 +333,9 @@ export function getLegendOfScale({
   }
 
   const formatLabel = labelFormat || getQuantLabelFormat(scale.domain(), fieldType);
+  if (scaleType === SCALE_TYPES.jenks) {
+    scale.scaleType = SCALE_TYPES.jenks;
+  }
 
   return getQuantLegends(scale, formatLabel);
 }
@@ -382,7 +411,7 @@ export function getCategoricalColorMap(
   colors: string[],
   domain: (string | number | string[] | number[] | null)[]
 ): any {
-  const uniqueValues = unique(domain).sort();
+  const uniqueValues = sortOrdinalValues(unique(domain));
   const colorMap = colors.map(color => [null, color]);
 
   if (colors.length === 0 || uniqueValues.length === 0) {
@@ -523,7 +552,7 @@ export function getHistogramDomain({
   dataset,
   fieldValueAccessor
 }: {
-  aggregatedBins?: AggregatedBin[];
+  aggregatedBins?: Record<number, AggregatedBin>;
   columnStats?: FilterProps['columnStats'];
   dataset?: KeplerTable;
   fieldValueAccessor: (idx: unknown) => number;
@@ -597,7 +626,7 @@ export function selectRestCategoricalColorMapByIndex(
   const uniqValueDict = Object.fromEntries(uniqueValues.map(val => [val, false]));
   colorMap.forEach(cm => {
     toArray(cm[0]).forEach(v => {
-      if (v) uniqValueDict[v] = true;
+      if (notNullorUndefined(v)) uniqValueDict[v] = true;
     });
   });
   const rest = Object.keys(uniqValueDict).filter(v => !uniqValueDict[v]);
@@ -626,7 +655,7 @@ export function removeCategoricalValueFromColorMap(
   }
   const newColorMap = colorMap.map((cm, i) => {
     if (i === index) {
-      if (!cm[0]) {
+      if (!notNullorUndefined(cm[0])) {
         return [null, cm[1]];
       }
       const currentUniqueValues = toArray(cm[0]);
@@ -653,7 +682,7 @@ export function addCategoricalValuesToColorMap(
 
   const newColorMap = colorMap.map((cm, i) => {
     if (i === index) {
-      if (!cm[0]) {
+      if (!notNullorUndefined(cm[0])) {
         return [items, cm[1]];
       }
       const currentUniqueValues = toArray(cm[0]);
@@ -667,7 +696,7 @@ export function addCategoricalValuesToColorMap(
         v => !items.includes(v)
       );
       return [updatedUniqueValues, cm[1]];
-    } else if (currentUniqueValues && items.includes(currentUniqueValues)) {
+    } else if (notNullorUndefined(currentUniqueValues) && items.includes(currentUniqueValues)) {
       return [null, cm[1]];
     }
 

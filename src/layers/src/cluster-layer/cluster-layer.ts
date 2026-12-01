@@ -9,6 +9,7 @@ import ClusterLayerIcon from './cluster-layer-icon';
 import {
   ColorRange,
   Merge,
+  VisConfigBoolean,
   VisConfigColorRange,
   VisConfigNumber,
   VisConfigRange,
@@ -20,16 +21,22 @@ import {VisualChannels} from '../base-layer';
 export type ClusterLayerVisConfigSettings = {
   opacity: VisConfigNumber;
   clusterRadius: VisConfigNumber;
+  clusterRadiusInMeters: VisConfigBoolean;
+  clusterRadiusMeters: VisConfigNumber;
   colorRange: VisConfigColorRange;
   radiusRange: VisConfigRange;
+  minClusterSize: VisConfigNumber;
   colorAggregation: VisConfigSelection;
 };
 
 export type ClusterLayerVisConfig = {
   opacity: number;
   clusterRadius: number;
+  clusterRadiusInMeters: boolean;
+  clusterRadiusMeters: number;
   colorRange: ColorRange;
   radiusRange: [number, number];
+  minClusterSize: number;
   colorAggregation: AggregationTypes;
 };
 
@@ -38,14 +45,20 @@ export type ClusterLayerConfig = Merge<AggregationLayerConfig, {visConfig: Clust
 export const clusterVisConfigs: {
   opacity: 'opacity';
   clusterRadius: 'clusterRadius';
+  clusterRadiusInMeters: 'clusterRadiusInMeters';
+  clusterRadiusMeters: 'clusterRadiusMeters';
   colorRange: 'colorRange';
   radiusRange: 'clusterRadiusRange';
+  minClusterSize: 'minClusterSize';
   colorAggregation: 'colorAggregation';
 } = {
   opacity: 'opacity',
   clusterRadius: 'clusterRadius',
+  clusterRadiusInMeters: 'clusterRadiusInMeters',
+  clusterRadiusMeters: 'clusterRadiusMeters',
   colorRange: 'colorRange',
   radiusRange: 'clusterRadiusRange',
+  minClusterSize: 'minClusterSize',
   colorAggregation: 'colorAggregation'
 };
 
@@ -103,6 +116,7 @@ export default class ClusterLayer extends AggregationLayer {
     };
 
     const defaultLayerProps = this.getDefaultDeckLayerProps(opts);
+    const countLabelProps = this.getCountLabelProps(opts);
 
     const {_filterData: filterData, ...clusterData} = data;
     const hoveredObject = this.hasHoveredObject(objectHovered);
@@ -116,7 +130,12 @@ export default class ClusterLayer extends AggregationLayer {
         // radius
         radiusScale: 1,
         radiusRange: visConfig.radiusRange,
-        clusterRadius: visConfig.clusterRadius,
+        clusterRadius:
+          visConfig.clusterRadiusInMeters === true
+            ? visConfig.clusterRadiusMeters
+            : visConfig.clusterRadius,
+        clusterRadiusInMeters: visConfig.clusterRadiusInMeters === true,
+        minPointCount: visConfig.minClusterSize,
 
         // color
         colorRange: this.getColorRange(visConfig.colorRange),
@@ -132,7 +151,8 @@ export default class ClusterLayer extends AggregationLayer {
         updateTriggers,
 
         // call back from layer after calculate clusters
-        onSetColorDomain: layerCallbacks.onSetLayerDomain
+        onSetColorDomain: layerCallbacks.onSetLayerDomain,
+        ...countLabelProps
       }),
       // hover layer
       ...(hoveredObject
